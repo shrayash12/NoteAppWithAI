@@ -88,10 +88,10 @@ class _AiDisclosureSheet extends StatelessWidget {
           ),
           const SizedBox(height: 16),
           Text(
-            'Enhance, Summarize, and Translate send the text you submit to '
-            "Google's Gemini API to generate the result. Only that text is "
-            'sent — not your other notes, account details, or files — and '
-            "it isn't used to train Google's models by us.",
+            'WHAT is sent: the note text you submit to Enhance, Summarize, or Translate.\n\n'
+            "WHO receives it: Google (Gemini API), a third-party AI service.\n\n"
+            'Nothing else is sent — not your other notes, photos, voice recordings, '
+            "or account details — and we don't use it to train AI models.",
             style: TextStyle(
               fontSize: 14,
               height: 1.5,
@@ -137,7 +137,7 @@ class _AiDisclosureSheet extends StatelessWidget {
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                     ),
                     child: const Text(
-                      'Allow & Continue',
+                      'Allow Sharing with Google',
                       style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
                     ),
                   ),

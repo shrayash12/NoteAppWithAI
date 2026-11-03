@@ -1,11 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../models/subscription.dart';
 import '../providers/notes_provider.dart';
 import '../providers/usage_provider.dart';
 import '../services/subscription_service.dart';
 import '../theme/app_theme.dart';
+
+const _kPrivacyPolicyUrl = 'https://shrayash12.github.io/NoteAppWithAI/privacy-policy.html';
+const _kTermsOfUseUrl = 'https://www.apple.com/legal/internet-services/itunes/dev/stdeula/';
 
 /// Paywall shown when a user hits their AI usage limit, or when they open
 /// it from Settings to manage/upgrade their plan.
@@ -71,6 +75,13 @@ class _UpgradeScreenState extends State<UpgradeScreen> {
       }
     } finally {
       if (mounted) setState(() => _purchasingPackageId = null);
+    }
+  }
+
+  Future<void> _openLink(String url) async {
+    final uri = Uri.parse(url);
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
     }
   }
 
@@ -197,6 +208,32 @@ class _UpgradeScreenState extends State<UpgradeScreen> {
                                 onTap: () => _buy(current?.annual),
                               )
                             : null,
+                      ),
+                      const SizedBox(height: 24),
+                      Text(
+                        'Subscriptions renew automatically unless cancelled at least 24 hours '
+                        'before the end of the current period. Manage or cancel anytime in your '
+                        'App Store account settings.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: AppTheme.getTextSecondaryColor(context),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          TextButton(
+                            onPressed: () => _openLink(_kPrivacyPolicyUrl),
+                            child: const Text('Privacy Policy', style: TextStyle(fontSize: 12)),
+                          ),
+                          Text('·', style: TextStyle(color: AppTheme.getTextSecondaryColor(context))),
+                          TextButton(
+                            onPressed: () => _openLink(_kTermsOfUseUrl),
+                            child: const Text('Terms of Use', style: TextStyle(fontSize: 12)),
+                          ),
+                        ],
                       ),
                     ],
                   ),

@@ -81,6 +81,7 @@ class NotesProvider extends ChangeNotifier {
 
   // Stream subscription for real-time updates
   StreamSubscription<QuerySnapshot>? _notesSubscription;
+  Timer? _loadingTimeout;
 
   List<Note> get notes => _notes;
   bool get isDarkMode => _isDarkMode;
@@ -326,23 +327,33 @@ class NotesProvider extends ChangeNotifier {
     _userId = userId;
     _isLoading = true;
     notifyListeners();
-    final prefs = await SharedPreferences.getInstance();
-    _isDarkMode = prefs.getBool('darkMode') ?? false;
-    _themeColorIndex = prefs.getInt('themeColorIndex') ?? 21;
-    _notificationsEnabled = prefs.getBool('notifications') ?? true;
-    _appLockEnabled = prefs.getBool('appLock') ?? false;
-    _biometricEnabled = prefs.getBool('biometric') ?? true;
-    _isGridView = prefs.getBool('gridView') ?? false;
-    _groupByDate = prefs.getBool('groupByDate') ?? false;
-    final reminderHour = prefs.getInt('reminderHour') ?? 9;
-    final reminderMinute = prefs.getInt('reminderMinute') ?? 0;
-    _reminderTime = TimeOfDay(hour: reminderHour, minute: reminderMinute);
-    // Reschedule on every app start in case it was lost after reboot/update
-    if (_notificationsEnabled) {
-      await NotificationService.scheduleDailyReminder(_reminderTime);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _isDarkMode = prefs.getBool('darkMode') ?? false;
+      _themeColorIndex = prefs.getInt('themeColorIndex') ?? 21;
+      _notificationsEnabled = prefs.getBool('notifications') ?? true;
+      _appLockEnabled = prefs.getBool('appLock') ?? false;
+      _biometricEnabled = prefs.getBool('biometric') ?? true;
+      _isGridView = prefs.getBool('gridView') ?? false;
+      _groupByDate = prefs.getBool('groupByDate') ?? false;
+      final reminderHour = prefs.getInt('reminderHour') ?? 9;
+      final reminderMinute = prefs.getInt('reminderMinute') ?? 0;
+      _reminderTime = TimeOfDay(hour: reminderHour, minute: reminderMinute);
+      // Load persisted drag-and-drop order before first Firestore snapshot
+      await _loadCustomOrder();
+    } catch (e) {
+      debugPrint('Error loading preferences: $e');
     }
-    // Load persisted drag-and-drop order before first Firestore snapshot
-    await _loadCustomOrder();
+
+    // Without a cache (fresh install) Firestore emits nothing until the server
+    // answers, so never let the shimmer outlive this timeout.
+    _loadingTimeout?.cancel();
+    _loadingTimeout = Timer(const Duration(seconds: 10), () {
+      if (_isLoading) {
+        _isLoading = false;
+        notifyListeners();
+      }
+    });
 
     // Set up real-time listener for Firestore
     _notesSubscription?.cancel();
@@ -350,6 +361,7 @@ class NotesProvider extends ChangeNotifier {
         .orderBy('createdAt', descending: true)
         .snapshots()
         .listen((snapshot) {
+      _loadingTimeout?.cancel();
       _notes = snapshot.docs.map((doc) {
         final data = doc.data() as Map<String, dynamic>;
         return Note.fromFirestore(data, doc.id);
@@ -372,9 +384,18 @@ class NotesProvider extends ChangeNotifier {
       notifyListeners();
     }, onError: (error) {
       debugPrint('Error loading notes from Firestore: $error');
+      _loadingTimeout?.cancel();
       _isLoading = false;
       notifyListeners();
     });
+
+    // Reschedule on every app start in case it was lost after reboot/update.
+    // Not awaited: a failure here must never block the notes list.
+    if (_notificationsEnabled) {
+      NotificationService.scheduleDailyReminder(_reminderTime).catchError(
+        (Object e) => debugPrint('Error scheduling daily reminder: $e'),
+      );
+    }
 
     notifyListeners();
   }
@@ -487,6 +508,7 @@ class NotesProvider extends ChangeNotifier {
   Future<void> clearOnSignOut() async {
     _notesSubscription?.cancel();
     _notesSubscription = null;
+    _loadingTimeout?.cancel();
     _notes = [];
     _customOrder = [];
     _userId = null;
@@ -500,6 +522,7 @@ class NotesProvider extends ChangeNotifier {
   @override
   void dispose() {
     _notesSubscription?.cancel();
+    _loadingTimeout?.cancel();
     super.dispose();
   }
 

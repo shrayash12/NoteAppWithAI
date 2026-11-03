@@ -349,7 +349,26 @@ class _AIActionSheetState extends State<_AIActionSheet> {
                 ),
               ),
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.info_outline, size: 14, color: AppTheme.getTextSecondaryColor(context)),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    "The text above will be sent to Google's Gemini AI service to generate the result. "
+                    'Nothing else from your account is shared.',
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.4,
+                      color: AppTheme.getTextSecondaryColor(context),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: Container(
