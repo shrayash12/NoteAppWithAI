@@ -18,6 +18,7 @@ import 'drawing_screen.dart';
 import 'checklist_screen.dart';
 import 'document_scanner_screen.dart';
 import '../widgets/smart_voice_note_modal.dart';
+import '../services/shortcut_service.dart';
 
 class MainScreen extends StatefulWidget {
   const MainScreen({super.key});
@@ -83,10 +84,36 @@ class _MainScreenState extends State<MainScreen>
         curve: const Interval(0.0, 0.5, curve: Curves.easeOut),
       ),
     );
+
+    // Attach after the first frame so a pending launcher shortcut opens on a
+    // fully built screen. MainScreen only exists once the user is signed in
+    // (or a guest), so login is always finished first.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) ShortcutService.instance.router.attach(_handleShortcut);
+    });
+  }
+
+  void _handleShortcut(String id) {
+    if (!mounted) return;
+    switch (id) {
+      case ShortcutRouter.newNote:
+        showTextNoteModal(context);
+        break;
+      case ShortcutRouter.voiceNote:
+        showSmartVoiceNoteModal(context);
+        break;
+      case ShortcutRouter.scanDocument:
+        launchDocumentScanner(context);
+        break;
+      case ShortcutRouter.aiAssistant:
+        showAIAssistantPanel(context);
+        break;
+    }
   }
 
   @override
   void dispose() {
+    ShortcutService.instance.router.detach(_handleShortcut);
     _controller.dispose();
     super.dispose();
   }
@@ -189,6 +216,10 @@ class _MainScreenState extends State<MainScreen>
   }
 }
 
+/// Opens the AI Assistant sheet (also used by the "AI Assistant" app shortcut).
+void showAIAssistantPanel(BuildContext context) =>
+    _AIFloatingButtonState.showPanel(context);
+
 class _AIFloatingButton extends StatefulWidget {
   @override
   State<_AIFloatingButton> createState() => _AIFloatingButtonState();
@@ -217,7 +248,7 @@ class _AIFloatingButtonState extends State<_AIFloatingButton>
     super.dispose();
   }
 
-  void _showAIPanel(BuildContext context) {
+  static void showPanel(BuildContext context) {
     final colorIndex = context.read<NotesProvider>().themeColorIndex;
     final gradient = AppTheme.accentGradient(colorIndex);
     final usage = context.read<UsageProvider>();
@@ -361,7 +392,7 @@ class _AIFloatingButtonState extends State<_AIFloatingButton>
     return ScaleTransition(
       scale: _pulseAnimation,
       child: GestureDetector(
-        onTap: () => _showAIPanel(context),
+        onTap: () => showPanel(context),
         child: Container(
           width: 52,
           height: 52,

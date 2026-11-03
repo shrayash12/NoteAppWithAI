@@ -15,6 +15,7 @@ import 'screens/auth_wrapper.dart';
 import 'screens/main_screen.dart';
 import 'screens/text_note_screen.dart';
 import 'screens/checklist_screen.dart';
+import 'services/shortcut_service.dart';
 import 'services/subscription_service.dart';
 import 'theme/app_theme.dart';
 import 'utils/notification_service.dart';
@@ -47,6 +48,7 @@ void main() async {
 
   await NotificationService.initialize();
   await SubscriptionService.configure();
+  await ShortcutService.instance.initialize();
 
   NotificationService.noteTapStream.listen((noteId) async {
     final ctx = navigatorKey.currentContext;
