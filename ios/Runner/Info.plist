@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Smartnotes App</string>
+	<string>SmartNotes</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -22,10 +22,6 @@
 	<string>$(FLUTTER_BUILD_NAME)</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
-	<key>CFBundleVersion</key>
-	<string>$(FLUTTER_BUILD_NUMBER)</string>
-	<key>LSRequiresIPhoneOS</key>
-	<true/>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -36,17 +32,29 @@
 				<string>com.googleusercontent.apps.186920755881-q444sc5bng3meet4d4gbf66vihua8ddn</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.shradharathod.smartnotes.widget</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>smartnotes</string>
+			</array>
+		</dict>
 	</array>
-	<key>NSFaceIDUsageDescription</key>
-	<string>Used to unlock locked notes</string>
+	<key>CFBundleVersion</key>
+	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>Used to take photos and scan documents for your notes</string>
-	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Used to attach photos from your library to your notes</string>
-	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Used to save photos from your notes to your library</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Used to unlock locked notes</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Used to record voice notes</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Used to save photos from your notes to your library</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Used to attach photos from your library to your notes</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Used to transcribe your voice notes for Smart Voice Note</string>
 	<key>UIApplicationSceneManifest</key>

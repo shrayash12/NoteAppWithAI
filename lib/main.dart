@@ -13,14 +13,12 @@ import 'providers/locale_provider.dart';
 import 'providers/usage_provider.dart';
 import 'screens/auth_wrapper.dart';
 import 'screens/main_screen.dart';
-import 'screens/text_note_screen.dart';
-import 'screens/checklist_screen.dart';
 import 'services/shortcut_service.dart';
+import 'services/widget_service.dart';
 import 'services/subscription_service.dart';
 import 'theme/app_theme.dart';
+import 'utils/note_opener.dart';
 import 'utils/notification_service.dart';
-import 'widgets/photo_preview_modal.dart';
-import 'widgets/document_note_modal.dart';
 import 'widgets/shimmer_widgets.dart';
 
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
@@ -49,6 +47,7 @@ void main() async {
   await NotificationService.initialize();
   await SubscriptionService.configure();
   await ShortcutService.instance.initialize();
+  await WidgetService.instance.initialize();
 
   NotificationService.noteTapStream.listen((noteId) async {
     final ctx = navigatorKey.currentContext;
@@ -72,24 +71,7 @@ void main() async {
 }
 
 void _openNoteFromNotification(BuildContext context, Note note) {
-  switch (note.type) {
-    case NoteType.text:
-      showTextNoteModal(context, note: note);
-      break;
-    case NoteType.checklist:
-      showChecklistModal(context, note: note);
-      break;
-    case NoteType.photo:
-      showPhotoPreviewModal(context, note);
-      break;
-    case NoteType.document:
-      showDocumentNoteModal(context, note);
-      break;
-    default:
-      // For voice and drawing, open as text note fallback
-      showTextNoteModal(context, note: note);
-      break;
-  }
+  openNoteWithLockCheck(context, note);
 }
 
 class SmartNotesApp extends StatelessWidget {
@@ -100,7 +82,11 @@ class SmartNotesApp extends StatelessWidget {
     return MultiProvider(
       providers: [
         ChangeNotifierProvider(
-          create: (_) => NotesProvider()..loadPreferences(),
+          create: (_) {
+            final provider = NotesProvider()..loadPreferences();
+            WidgetService.instance.attach(provider);
+            return provider;
+          },
         ),
         ChangeNotifierProvider(create: (_) => LocaleProvider()),
         ChangeNotifierProvider(create: (_) => UsageProvider()),

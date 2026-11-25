@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/note.dart';
@@ -19,6 +20,9 @@ import 'checklist_screen.dart';
 import 'document_scanner_screen.dart';
 import '../widgets/smart_voice_note_modal.dart';
 import '../services/shortcut_service.dart';
+import '../services/widget_link_router.dart';
+import '../services/widget_service.dart';
+import '../utils/note_opener.dart';
 
 class MainScreen extends StatefulWidget {
   const MainScreen({super.key});
@@ -89,8 +93,45 @@ class _MainScreenState extends State<MainScreen>
     // fully built screen. MainScreen only exists once the user is signed in
     // (or a guest), so login is always finished first.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) ShortcutService.instance.router.attach(_handleShortcut);
+      if (!mounted) return;
+      ShortcutService.instance.router.attach(_handleShortcut);
+      WidgetService.instance.linkRouter.attach(_handleWidgetAction);
     });
+  }
+
+  void _handleWidgetAction(WidgetAction action) {
+    if (!mounted) return;
+    switch (action) {
+      case NewNoteAction():
+        showTextNoteModal(context);
+      case OpenNoteAction(:final noteId):
+        _openNoteFromWidget(noteId);
+    }
+  }
+
+  Future<void> _openNoteFromWidget(String noteId) async {
+    final provider = context.read<NotesProvider>();
+    if (provider.isLoading) {
+      final loaded = Completer<void>();
+      void onChange() {
+        if (!provider.isLoading && !loaded.isCompleted) loaded.complete();
+      }
+
+      provider.addListener(onChange);
+      await loaded.future
+          .timeout(const Duration(seconds: 12), onTimeout: () {});
+      provider.removeListener(onChange);
+    }
+    if (!mounted) return;
+
+    final matches = provider.notes.where((n) => n.id == noteId);
+    if (matches.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('That note is no longer available.')),
+      );
+      return;
+    }
+    await openNoteWithLockCheck(context, matches.first);
   }
 
   void _handleShortcut(String id) {
@@ -114,6 +155,7 @@ class _MainScreenState extends State<MainScreen>
   @override
   void dispose() {
     ShortcutService.instance.router.detach(_handleShortcut);
+    WidgetService.instance.linkRouter.detach(_handleWidgetAction);
     _controller.dispose();
     super.dispose();
   }

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_brand">SmartNotes</string>
+    <string name="widget_add_note">New note</string>
+    <string name="widget_empty">No notes yet. Tap + to write one.</string>
+    <string name="widget_signed_out">Open SmartNotes to sign in.</string>
+    <string name="widget_small_description">Quick add and your latest note.</string>
+    <string name="widget_medium_description">Quick add and your three latest notes.</string>
+</resources>

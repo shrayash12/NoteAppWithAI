@@ -1,0 +1,3 @@
+// Only the version numbers are needed from Flutter; including the full
+// Debug/Release xcconfigs would also pull the Runner's CocoaPods into the widget.
+#include "../Flutter/Generated.xcconfig"
