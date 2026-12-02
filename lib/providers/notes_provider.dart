@@ -53,6 +53,63 @@ class NoteFilter {
       isLocked != null;
 
   static const NoteFilter none = NoteFilter();
+
+  /// Returns the notes that match this filter, pinned notes first, then in
+  /// the chosen sort order.
+  List<Note> apply(List<Note> notes) {
+    final filtered = notes.where((n) {
+      if (noteTypes.isNotEmpty && !noteTypes.contains(n.type)) return false;
+      if (isPinned == true && !n.isPinned) return false;
+      if (isFavorite == true && !n.isFavorite) return false;
+      if (isLocked == true && !n.isLocked) return false;
+      return true;
+    }).toList();
+
+    filtered.sort((a, b) {
+      if (a.isPinned != b.isPinned) {
+        return a.isPinned ? -1 : 1;
+      }
+      switch (sortOrder) {
+        case SortOrder.newest:
+          return b.createdAt.compareTo(a.createdAt);
+        case SortOrder.oldest:
+          return a.createdAt.compareTo(b.createdAt);
+        case SortOrder.alphabetical:
+          return a.title.toLowerCase().compareTo(b.title.toLowerCase());
+      }
+    });
+    return filtered;
+  }
+}
+
+/// Moves the note at [oldIndex] to [newIndex] within [visible], the list
+/// exactly as the user sees it, and returns all notes in the new order.
+///
+/// Positions come from what is on screen, not from [all], because the screen
+/// shows pinned notes first; using [all]'s positions would move the wrong
+/// note. Notes in [all] that weren't shown keep their order at the end.
+List<Note> reorderedByVisible(
+  List<Note> all,
+  List<Note> visible,
+  int oldIndex,
+  int newIndex,
+) {
+  if (oldIndex < 0 || oldIndex >= visible.length) return all;
+  // ReorderableListView reports the slot before removal.
+  if (newIndex > oldIndex) newIndex -= 1;
+  newIndex = newIndex.clamp(0, visible.length - 1);
+
+  final ordered = visible.toList();
+  ordered.insert(newIndex, ordered.removeAt(oldIndex));
+
+  final current = {for (final n in all) n.id: n};
+  final seen = <String>{};
+  return [
+    for (final n in ordered)
+      if (current.containsKey(n.id) && seen.add(n.id)) current[n.id]!,
+    for (final n in all)
+      if (seen.add(n.id)) n,
+  ];
 }
 
 class NotesProvider extends ChangeNotifier {
@@ -201,42 +258,7 @@ class NotesProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  List<Note> applyFilters(List<Note> notes) {
-    var filtered = notes.toList();
-
-    // Filter by note type
-    if (_filter.noteTypes.isNotEmpty) {
-      filtered = filtered.where((n) => _filter.noteTypes.contains(n.type)).toList();
-    }
-
-    // Filter by status
-    if (_filter.isPinned == true) {
-      filtered = filtered.where((n) => n.isPinned).toList();
-    }
-    if (_filter.isFavorite == true) {
-      filtered = filtered.where((n) => n.isFavorite).toList();
-    }
-    if (_filter.isLocked == true) {
-      filtered = filtered.where((n) => n.isLocked).toList();
-    }
-
-    // Sort: pinned notes always first, then by chosen sort order within each group
-    filtered.sort((a, b) {
-      if (a.isPinned != b.isPinned) {
-        return a.isPinned ? -1 : 1;
-      }
-      switch (_filter.sortOrder) {
-        case SortOrder.newest:
-          return b.createdAt.compareTo(a.createdAt);
-        case SortOrder.oldest:
-          return a.createdAt.compareTo(b.createdAt);
-        case SortOrder.alphabetical:
-          return a.title.toLowerCase().compareTo(b.title.toLowerCase());
-      }
-    });
-
-    return filtered;
-  }
+  List<Note> applyFilters(List<Note> notes) => _filter.apply(notes);
 
   // Get filtered notes for display
   List<Note> get filteredNotes => applyFilters(_notes);
@@ -648,12 +670,9 @@ class NotesProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> reorderNotes(int oldIndex, int newIndex) async {
-    if (oldIndex < newIndex) {
-      newIndex -= 1;
-    }
-    final note = _notes.removeAt(oldIndex);
-    _notes.insert(newIndex, note);
+  /// [visible] is the list as shown on screen (pinned notes first).
+  Future<void> reorderNotes(List<Note> visible, int oldIndex, int newIndex) async {
+    _notes = reorderedByVisible(_notes, visible, oldIndex, newIndex);
     _customOrder = _notes.map((n) => n.id).toList();
     notifyListeners();
     await _saveCustomOrder(); // persist so order survives screen switches & restarts

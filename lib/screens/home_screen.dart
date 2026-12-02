@@ -308,18 +308,28 @@ class _HomeScreenState extends State<HomeScreen> {
       case 4: notes = notesProvider.lockedNotesList; break;
       default: notes = notesProvider.allNotes;
     }
-    if (_selectedFilterIndex != 0 || notesProvider.filter.sortOrder != SortOrder.newest) {
-      // Any explicit sort choice (Oldest/A-Z) overrides manual drag order,
-      // since the two can't coexist meaningfully.
-      notes = notesProvider.applyFilters(notes);
+    // The drag-and-drop order only applies to the plain All Notes view. Any
+    // filter from the filter sheet, a sort choice (Oldest/A-Z) or grouping by
+    // date shows the filtered, sorted list instead.
+    final useManualOrder = _selectedFilterIndex == 0 &&
+        !notesProvider.hasActiveFilters &&
+        notesProvider.filter.sortOrder == SortOrder.newest &&
+        !notesProvider.groupByDate;
+    if (useManualOrder) {
+      // Pinned notes on top; everything else keeps its dragged order.
+      notes = [
+        ...notes.where((n) => n.isPinned),
+        ...notes.where((n) => !n.isPinned),
+      ];
     } else {
-      // Default "All Notes" view: preserve drag-and-drop order, pinned notes float to top
-      notes = notes.toList();
-      notes.sort((a, b) {
-        if (a.isPinned && !b.isPinned) return -1;
-        if (!a.isPinned && b.isPinned) return 1;
-        return 0;
-      });
+      notes = notesProvider.applyFilters(notes);
+      if (notesProvider.groupByDate) {
+        // Date sections need date order, or a section repeats.
+        final oldestFirst = notesProvider.filter.sortOrder == SortOrder.oldest;
+        notes.sort((a, b) => oldestFirst
+            ? a.createdAt.compareTo(b.createdAt)
+            : b.createdAt.compareTo(a.createdAt));
+      }
     }
     _allCurrentNotes = notes;
 
@@ -385,13 +395,14 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
-    // Reorderable list (All filter, list view)
-    if (_selectedFilterIndex == 0) {
+    // Reorderable list (plain All Notes view, list layout)
+    if (useManualOrder) {
       return ReorderableListView.builder(
         scrollController: _scrollController,
         padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
         buildDefaultDragHandles: true,
-        onReorder: (oldIndex, newIndex) => notesProvider.reorderNotes(oldIndex, newIndex),
+        onReorder: (oldIndex, newIndex) =>
+            notesProvider.reorderNotes(notes, oldIndex, newIndex),
         proxyDecorator: (child, index, animation) => AnimatedBuilder(
           animation: animation,
           builder: (context, child) {
