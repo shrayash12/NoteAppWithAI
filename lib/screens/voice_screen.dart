@@ -222,7 +222,7 @@ class _VoiceScreenState extends State<VoiceScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.deleteVoiceNote),
-        content: Text(l10n.deleteVoiceConfirm),
+        content: Text(l10n.moveToTrashConfirm),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),

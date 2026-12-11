@@ -89,6 +89,14 @@ class Note {
   final String? ocrText;
   final DateTime? reminderDateTime;
 
+  /// When the note was moved to Recently Deleted; null for a normal note.
+  final DateTime? deletedAt;
+
+  /// Goes up by one each time the title, text or checklist changes.
+  final int revision;
+
+  bool get isDeleted => deletedAt != null;
+
   Note({
     required this.id,
     required this.title,
@@ -109,6 +117,8 @@ class Note {
     this.tags = const [],
     this.ocrText,
     this.reminderDateTime,
+    this.deletedAt,
+    this.revision = 0,
   });
 
   Color get noteColor {
@@ -141,6 +151,9 @@ class Note {
     DateTime? reminderDateTime,
     bool clearReminder = false,
     bool clearFolder = false,
+    DateTime? deletedAt,
+    bool clearDeleted = false,
+    int? revision,
   }) {
     return Note(
       id: id ?? this.id,
@@ -162,6 +175,8 @@ class Note {
       tags: tags ?? this.tags,
       ocrText: clearOcrText ? null : (ocrText ?? this.ocrText),
       reminderDateTime: clearReminder ? null : (reminderDateTime ?? this.reminderDateTime),
+      deletedAt: clearDeleted ? null : (deletedAt ?? this.deletedAt),
+      revision: revision ?? this.revision,
     );
   }
 
@@ -186,6 +201,8 @@ class Note {
       'tags': tags,
       'ocrText': ocrText,
       'reminderDateTime': reminderDateTime?.toIso8601String(),
+      'deletedAt': deletedAt?.toIso8601String(),
+      'revision': revision,
     };
   }
 
@@ -216,6 +233,9 @@ class Note {
       reminderDateTime: json['reminderDateTime'] != null
           ? DateTime.parse(json['reminderDateTime'])
           : null,
+      deletedAt:
+          json['deletedAt'] != null ? DateTime.parse(json['deletedAt']) : null,
+      revision: json['revision'] ?? 0,
     );
   }
 
@@ -245,6 +265,13 @@ class Note {
     };
   }
 
+  /// The whole document, for a note that doesn't exist yet.
+  Map<String, dynamic> toFirestoreForCreate() => {
+        ...toFirestore(),
+        'revision': revision,
+        if (deletedAt != null) 'deletedAt': Timestamp.fromDate(deletedAt!),
+      };
+
   factory Note.fromFirestore(Map<String, dynamic> data, String documentId) {
     return Note(
       id: documentId,
@@ -270,6 +297,8 @@ class Note {
       tags: data['tags'] != null ? List<String>.from(data['tags']) : [],
       ocrText: data['ocrText'],
       reminderDateTime: (data['reminderDateTime'] as Timestamp?)?.toDate(),
+      deletedAt: (data['deletedAt'] as Timestamp?)?.toDate(),
+      revision: data['revision'] ?? 0,
     );
   }
 }

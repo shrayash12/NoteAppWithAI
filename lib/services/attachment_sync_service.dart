@@ -119,6 +119,7 @@ class AttachmentSyncService {
     required this.upload,
     required this.apply,
     required this.download,
+    this.afterSync,
   });
 
   final List<Note> Function() notes;
@@ -131,6 +132,9 @@ class AttachmentSyncService {
   /// Saves the link into the note.
   final void Function(PendingUpload, String url) apply;
   final Future<void> Function(String url) download;
+
+  /// Runs after each pass, for other work that waits for internet.
+  final Future<void> Function()? afterSync;
 
   // Links already made, by phone path. The note may not show the new link yet,
   // and uploading the same file again would break the first link.
@@ -166,6 +170,7 @@ class AttachmentSyncService {
       do {
         _runAgain = false;
         await _syncOnce();
+        await afterSync?.call();
       } while (_runAgain && !_stopped);
     } finally {
       _running = false;

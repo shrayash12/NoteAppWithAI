@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_storage/firebase_storage.dart';
 import '../models/note.dart';
+import '../models/note_version.dart';
+import '../utils/retention_policy.dart';
 import '../utils/notification_service.dart';
 import '../utils/local_files.dart';
 import '../utils/file_helper.dart' as file_helper;
@@ -15,6 +18,7 @@ import '../services/attachment_sync_service.dart';
 const _kGuestModeKey = 'guest_mode_enabled';
 const _kGuestNotesKey = 'guest_notes';
 const _kGuestBackupKey = 'guest_notes_backup';
+const _kGuestVersionsKey = 'guest_versions';
 
 enum SortOrder { newest, oldest, alphabetical }
 
@@ -141,7 +145,30 @@ Note keepUploadedLinks(Note incoming, Note? current) {
 }
 
 class NotesProvider extends ChangeNotifier {
+  /// [firestore] and [deleteRemoteFile] can be replaced in tests.
+  NotesProvider({
+    FirebaseFirestore? firestore,
+    Future<void> Function(String url)? deleteRemoteFile,
+    this.versionPolicy = VersionPolicy.standard,
+  })  : _firestore = firestore,
+        _deleteRemoteFile = deleteRemoteFile ?? _deleteFromStorage;
+
+  final FirebaseFirestore? _firestore;
+  final Future<void> Function(String url) _deleteRemoteFile;
+  FirebaseFirestore get _db => _firestore ?? FirebaseFirestore.instance;
+
+  /// How many versions of a note are kept, and for how long.
+  final VersionPolicy versionPolicy;
+
   List<Note> _notes = [];
+  List<Note> _trash = []; // notes in Recently Deleted, newest deletion first
+  Set<String> _pendingSyncIds = {}; // notes with changes the server hasn't got
+  bool _lastSnapshotFromServer = false;
+  bool _processingPurges = false;
+  final Map<String, String> _lastVersionFingerprint = {};
+  Map<String, List<NoteVersion>> _guestVersions = {};
+  final StreamController<String> _guestVersionEvents =
+      StreamController<String>.broadcast();
   List<String> _customOrder = []; // persisted drag-and-drop order (note IDs)
   bool _isDarkMode = false;
   int _themeColorIndex = 21;
@@ -159,7 +186,7 @@ class NotesProvider extends ChangeNotifier {
 
   // Per-user Firestore path
   String? _userId;
-  CollectionReference get _notesCollection => FirebaseFirestore.instance
+  CollectionReference get _notesCollection => _db
       .collection('users')
       .doc(_userId!)
       .collection('notes');
@@ -170,6 +197,14 @@ class NotesProvider extends ChangeNotifier {
   AttachmentSyncService? _attachmentSync;
 
   List<Note> get notes => _notes;
+
+  /// Notes in Recently Deleted, most recently deleted first.
+  List<Note> get trash => _trash;
+  int get trashCount => _trash.length;
+
+  /// True while this note has a change that hasn't reached the server yet.
+  bool isPendingSync(String noteId) => _pendingSyncIds.contains(noteId);
+  int get pendingSyncCount => _pendingSyncIds.length;
   bool get isDarkMode => _isDarkMode;
   int get themeColorIndex => _themeColorIndex;
   bool get notificationsEnabled => _notificationsEnabled;
@@ -409,13 +444,20 @@ class NotesProvider extends ChangeNotifier {
     _notesSubscription?.cancel();
     _notesSubscription = _notesCollection
         .orderBy('createdAt', descending: true)
-        .snapshots()
+        .snapshots(includeMetadataChanges: true)
         .listen((snapshot) {
       _loadingTimeout?.cancel();
-      _notes = snapshot.docs.map((doc) {
+      final all = snapshot.docs.map((doc) {
         final data = doc.data() as Map<String, dynamic>;
         return Note.fromFirestore(data, doc.id);
       }).toList();
+      _notes = [for (final n in all) if (!n.isDeleted) n];
+      _trash = _sortedTrash([for (final n in all) if (n.isDeleted) n]);
+      _pendingSyncIds = {
+        for (final doc in snapshot.docs)
+          if (doc.metadata.hasPendingWrites) doc.id,
+      };
+      _lastSnapshotFromServer = !snapshot.metadata.isFromCache;
       _applyCustomOrder(_notes); // restore drag-and-drop order
       _isLoading = false;
       _attachmentSync?.syncNow();
@@ -433,6 +475,8 @@ class NotesProvider extends ChangeNotifier {
         }
       }
       notifyListeners();
+      // Only the server can say a note is really old enough to be removed.
+      if (_lastSnapshotFromServer) unawaited(_afterServerSync());
     }, onError: (error) {
       debugPrint('Error loading notes from Firestore: $error');
       _loadingTimeout?.cancel();
@@ -486,12 +530,16 @@ class NotesProvider extends ChangeNotifier {
     await _loadCustomOrder();
 
     final raw = prefs.getString(_kGuestNotesKey);
-    _notes = raw == null || raw.isEmpty
-        ? []
+    final all = raw == null || raw.isEmpty
+        ? <Note>[]
         : (jsonDecode(raw) as List<dynamic>)
             .map((e) => Note.fromJson(e as Map<String, dynamic>))
             .toList();
+    _notes = [for (final n in all) if (!n.isDeleted) n];
+    _trash = _sortedTrash([for (final n in all) if (n.isDeleted) n]);
+    _loadGuestVersions(prefs);
     _applyCustomOrder(_notes);
+    await purgeExpired(); // guest notes are all on this phone, so safe to do now
     _isLoading = false;
 
     if (!_remindersRescheduled) {
@@ -512,8 +560,37 @@ class NotesProvider extends ChangeNotifier {
 
   Future<void> _persistGuestNotes() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kGuestNotesKey, jsonEncode(_notes.map((n) => n.toJson()).toList()));
+    await prefs.setString(
+        _kGuestNotesKey,
+        jsonEncode([..._notes, ..._trash].map((n) => n.toJson()).toList()));
   }
+
+  void _loadGuestVersions(SharedPreferences prefs) {
+    _guestVersions = {};
+    final raw = prefs.getString(_kGuestVersionsKey);
+    if (raw == null || raw.isEmpty) return;
+    final decoded = jsonDecode(raw) as Map<String, dynamic>;
+    decoded.forEach((noteId, list) {
+      _guestVersions[noteId] = [
+        for (final v in list as List)
+          NoteVersion.fromJson(Map<String, dynamic>.from(v as Map)),
+      ];
+    });
+  }
+
+  Future<void> _persistGuestVersions() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _kGuestVersionsKey,
+      jsonEncode({
+        for (final e in _guestVersions.entries)
+          if (e.value.isNotEmpty) e.key: e.value.map((v) => v.toJson()).toList(),
+      }),
+    );
+  }
+
+  List<Note> _sortedTrash(List<Note> notes) =>
+      notes..sort((a, b) => b.deletedAt!.compareTo(a.deletedAt!));
 
   /// Call this when a guest taps "Sign In". The notes stay on the phone until
   /// [migrateGuestNotesToFirestore] has copied them into the account.
@@ -540,18 +617,30 @@ class NotesProvider extends ChangeNotifier {
         .map((e) => Note.fromJson(e as Map<String, dynamic>))
         .toList();
 
-    final collection = FirebaseFirestore.instance
-        .collection('users')
-        .doc(userId)
-        .collection('notes');
+    final collection = _db.collection('users').doc(userId).collection('notes');
+    final versionsRaw = prefs.getString(_kGuestVersionsKey);
+    final versions = <NoteVersion>[
+      if (versionsRaw != null && versionsRaw.isNotEmpty)
+        for (final list
+            in (jsonDecode(versionsRaw) as Map<String, dynamic>).values)
+          for (final v in list as List)
+            NoteVersion.fromJson(Map<String, dynamic>.from(v as Map)),
+    ];
     final writes = [
       for (final note in guestNotes)
-        collection.doc(note.id).set(note.toFirestore()),
+        collection.doc(note.id).set(note.toFirestoreForCreate()),
+      for (final v in versions)
+        collection
+            .doc(v.noteId)
+            .collection('versions')
+            .doc(v.id)
+            .set(v.toFirestore()),
     ];
     await prefs.setString(_kGuestBackupKey, raw);
     await prefs.remove(_kGuestNotesKey);
     unawaited(Future.wait(writes).then((_) async {
       await prefs.remove(_kGuestBackupKey);
+      await prefs.remove(_kGuestVersionsKey);
     }).catchError((Object e) async {
       debugPrint('Error migrating guest notes: $e');
       await prefs.setString(_kGuestNotesKey, raw);
@@ -565,6 +654,10 @@ class NotesProvider extends ChangeNotifier {
     _loadingTimeout?.cancel();
     _stopAttachmentSync();
     _notes = [];
+    _trash = [];
+    _pendingSyncIds = {};
+    _lastSnapshotFromServer = false;
+    _lastVersionFingerprint.clear();
     _customOrder = [];
     _userId = null;
     _isLoading = true;
@@ -576,6 +669,7 @@ class NotesProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _guestVersionEvents.close();
     _stopAttachmentSync();
     _notesSubscription?.cancel();
     _loadingTimeout?.cancel();
@@ -631,41 +725,395 @@ class NotesProvider extends ChangeNotifier {
       notifyListeners();
       await _persistGuestNotes();
     } else {
-      _send(_notesCollection.doc(note.id).set(note.toFirestore()),
+      _send(_notesCollection.doc(note.id).set(note.toFirestoreForCreate()),
           'Adding note');
     }
     await _setReminder(note, replace: false);
   }
 
+  /// Saves changes to a note. The revision number goes up when the title,
+  /// text or checklist changed. A saved change never touches whether the note
+  /// is in Recently Deleted, so an old copy on another phone can't undelete it.
   Future<void> updateNote(Note note) async {
     final idx = _notes.indexWhere((n) => n.id == note.id);
+    final current = idx == -1 ? null : _notes[idx];
+    final contentChanged =
+        current != null && noteFingerprint(current) != noteFingerprint(note);
     if (_isGuestMode) {
       if (idx != -1) {
-        _notes[idx] = note;
+        _notes[idx] = note.copyWith(
+          revision: current!.revision + (contentChanged ? 1 : 0),
+          clearDeleted: true,
+        );
         notifyListeners();
         await _persistGuestNotes();
       }
     } else {
-      final latest = keepUploadedLinks(note, idx == -1 ? null : _notes[idx]);
-      _send(_notesCollection.doc(note.id).update(latest.toFirestore()),
-          'Updating note');
+      final latest = keepUploadedLinks(note, current);
+      _send(
+        _notesCollection.doc(note.id).update({
+          ...latest.toFirestore(),
+          if (contentChanged) 'revision': FieldValue.increment(1),
+        }),
+        'Updating note',
+      );
     }
     await _setReminder(note, replace: true);
   }
 
-  Future<void> deleteNote(String id) async {
+  /// Moves a note to Recently Deleted. Everything about it is kept.
+  Future<void> moveToTrash(String id) async {
+    final idx = _notes.indexWhere((n) => n.id == id);
+    if (idx == -1) return;
+    final now = DateTime.now();
     if (_isGuestMode) {
-      _notes.removeWhere((n) => n.id == id);
+      final note = _notes.removeAt(idx);
+      _trash = _sortedTrash([..._trash, note.copyWith(deletedAt: now)]);
       notifyListeners();
       await _persistGuestNotes();
     } else {
-      _send(_notesCollection.doc(id).delete(), 'Deleting note');
+      _send(
+        _notesCollection
+            .doc(id)
+            .update({'deletedAt': Timestamp.fromDate(now)}),
+        'Moving note to trash',
+      );
     }
+    await _cancelReminder(id);
+  }
+
+  /// Same as [moveToTrash]; this is what every "delete" button calls.
+  Future<void> deleteNote(String id) => moveToTrash(id);
+
+  /// Puts a note from Recently Deleted back where it was.
+  Future<void> restoreFromTrash(String id) async {
+    final idx = _trash.indexWhere((n) => n.id == id);
+    if (idx == -1) return;
+    final restored = _trash[idx].copyWith(clearDeleted: true);
+    if (_isGuestMode) {
+      _trash.removeAt(idx);
+      _notes.insert(0, restored);
+      _applyCustomOrder(_notes);
+      notifyListeners();
+      await _persistGuestNotes();
+    } else {
+      _send(
+        _notesCollection.doc(id).update({'deletedAt': FieldValue.delete()}),
+        'Restoring note',
+      );
+    }
+    await _setReminder(restored, replace: false);
+  }
+
+  /// Removes a note in Recently Deleted for good, with its files and versions.
+  Future<void> deletePermanently(String id) async {
+    final matches = _trash.where((n) => n.id == id);
+    if (matches.isEmpty) return;
+    await _purge(matches.first);
+    notifyListeners();
+  }
+
+  /// Removes everything in Recently Deleted for good.
+  Future<void> emptyTrash() async {
+    for (final note in List.of(_trash)) {
+      await _purge(note);
+    }
+    notifyListeners();
+  }
+
+  /// Removes a note that was never meant to be kept, such as an empty draft.
+  /// It does not go to Recently Deleted.
+  Future<void> discardNote(String id) async {
+    final matches = [..._notes, ..._trash].where((n) => n.id == id);
+    if (matches.isEmpty) return;
+    await _purge(matches.first);
+    notifyListeners();
+  }
+
+  /// Removes notes that have been in Recently Deleted for 30 days. On a signed
+  /// in account this waits until the server has confirmed the notes, so a note
+  /// restored on another phone is never removed by a phone that is behind.
+  Future<int> purgeExpired({DateTime? now}) async {
+    if (!_isGuestMode && !_lastSnapshotFromServer) return 0;
+    final at = now ?? DateTime.now();
+    final expired = _trash.where((n) => isTrashExpired(n, at)).toList();
+    for (final note in expired) {
+      await _purge(note);
+    }
+    if (expired.isNotEmpty) notifyListeners();
+    return expired.length;
+  }
+
+  Future<void> _purge(Note note) async {
+    final others = [..._notes, ..._trash].where((n) => n.id != note.id);
+    final files = unsharedFiles([note], others, LocalFiles.nameOf);
+    _notes.removeWhere((n) => n.id == note.id);
+    _trash.removeWhere((n) => n.id == note.id);
+    // A note that was never edited or saved has no cloud leftovers to clear.
+    final mayHaveVersions =
+        note.revision > 0 || _lastVersionFingerprint.containsKey(note.id);
+    _lastVersionFingerprint.remove(note.id);
+
+    // The copies on this phone go right away.
+    for (final path in files) {
+      try {
+        final local = LocalFiles.resolve(path);
+        if (!LocalFiles.isRemote(local)) file_helper.deleteFile(local);
+      } catch (e) {
+        debugPrint('Could not remove a file: $e');
+      }
+    }
+    await _cancelReminder(note.id);
+
+    if (_isGuestMode) {
+      _guestVersions.remove(note.id);
+      await _persistGuestNotes();
+      await _persistGuestVersions();
+      if (!_guestVersionEvents.isClosed) _guestVersionEvents.add(note.id);
+    } else {
+      _send(_notesCollection.doc(note.id).delete(), 'Deleting note');
+      // The cloud copies need internet, so they wait in a list that survives
+      // restarts until they are done.
+      final remote = files.where(LocalFiles.isRemote).toList();
+      if (remote.isNotEmpty || mayHaveVersions) {
+        await _queuePurge(note.id, remote);
+      }
+    }
+  }
+
+  // ── Finishing a permanent deletion once there is internet ───────────────
+
+  String get _purgeQueueKey => 'purge_queue_$_userId';
+
+  Future<void> _queuePurge(String noteId, Iterable<String> links) async {
+    final prefs = await SharedPreferences.getInstance();
+    final queue = prefs.getStringList(_purgeQueueKey) ?? [];
+    queue.add(jsonEncode({'noteId': noteId, 'files': links.toList(), 'attempts': 0}));
+    await prefs.setStringList(_purgeQueueKey, queue);
+    unawaited(_processPurges());
+  }
+
+  /// Deletes the cloud files and old versions of notes that were deleted for
+  /// good. Whatever can't be done yet (no internet) is tried again later.
+  Future<void> _processPurges() async {
+    final uid = _userId;
+    if (_processingPurges || _isGuestMode || uid == null) return;
+    _processingPurges = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final key = _purgeQueueKey;
+      for (final raw in List<String>.of(prefs.getStringList(key) ?? [])) {
+        if (_userId != uid) break; // signed out or switched account meanwhile
+        final entry = jsonDecode(raw) as Map<String, dynamic>;
+        String? replacement;
+        try {
+          await _finishPurge(uid, entry['noteId'] as String,
+              List<String>.from(entry['files'] as List));
+        } catch (e) {
+          final attempts = (entry['attempts'] as int? ?? 0) + 1;
+          debugPrint('Deleting cloud copies will be retried: $e');
+          if (attempts < 20) replacement = jsonEncode({...entry, 'attempts': attempts});
+        }
+        final queue = prefs.getStringList(key) ?? [];
+        final at = queue.indexOf(raw);
+        if (at != -1) {
+          if (replacement == null) {
+            queue.removeAt(at);
+          } else {
+            queue[at] = replacement;
+          }
+          await prefs.setStringList(key, queue);
+        }
+      }
+    } finally {
+      _processingPurges = false;
+    }
+  }
+
+  Future<void> _finishPurge(String uid, String noteId, List<String> files) async {
+    final versions = _db
+        .collection('users')
+        .doc(uid)
+        .collection('notes')
+        .doc(noteId)
+        .collection('versions');
+    // Source.server on purpose: this must fail while offline, not read a cache.
+    final snapshot = await versions.get(const GetOptions(source: Source.server));
+    for (var i = 0; i < snapshot.docs.length; i += 400) {
+      final batch = _db.batch();
+      for (final doc in snapshot.docs.skip(i).take(400)) {
+        batch.delete(doc.reference);
+      }
+      await batch.commit();
+    }
+    for (final url in files) {
+      await _deleteRemoteFile(url);
+    }
+  }
+
+  Future<void> _afterServerSync() async {
+    try {
+      await purgeExpired();
+      await _processPurges();
+    } catch (e) {
+      debugPrint('Cleanup after sync failed: $e');
+    }
+  }
+
+  static Future<void> _deleteFromStorage(String url) async {
+    try {
+      await FirebaseStorage.instance.refFromURL(url).delete();
+    } on FirebaseException catch (e) {
+      // Already gone, or not ours to delete: nothing more to do.
+      if (e.code != 'object-not-found' && e.code != 'unauthorized') rethrow;
+    }
+  }
+
+  Future<void> _cancelReminder(String id) async {
     try {
       await NotificationService.cancelNoteReminder(id);
     } catch (e) {
       debugPrint('Error cancelling reminder: $e');
     }
+  }
+
+  // ── Version history ─────────────────────────────────────────────────────
+
+  String get _deviceLabel {
+    if (kIsWeb) return 'Web';
+    switch (defaultTargetPlatform) {
+      case TargetPlatform.iOS:
+        return 'iOS';
+      case TargetPlatform.android:
+        return 'Android';
+      case TargetPlatform.macOS:
+        return 'macOS';
+      default:
+        return 'Device';
+    }
+  }
+
+  CollectionReference<Map<String, dynamic>> _versionsOf(String noteId) =>
+      _notesCollection.doc(noteId).collection('versions');
+
+  /// Saves the note's current title, text and checklist as a version.
+  ///
+  /// Does nothing (returns null) when it is empty or when nothing changed since
+  /// the newest version, so it is safe to call as often as needed.
+  Future<NoteVersion?> captureVersion(
+    Note note, {
+    String reason = VersionReason.periodic,
+  }) async {
+    final empty = note.title.isEmpty &&
+        note.content.isEmpty &&
+        (note.checklistItems?.isEmpty ?? true);
+    if (empty) return null;
+
+    final fingerprint = noteFingerprint(note);
+    if (_lastVersionFingerprint[note.id] == fingerprint) return null;
+    final latest = await _latestVersion(note.id);
+    if (latest != null && latest.fingerprint == fingerprint) {
+      _lastVersionFingerprint[note.id] = fingerprint;
+      return null;
+    }
+
+    final version = NoteVersion.fromNote(
+      note,
+      id: const Uuid().v4(),
+      deviceName: _deviceLabel,
+      reason: reason,
+    );
+    _lastVersionFingerprint[note.id] = fingerprint;
+    if (_isGuestMode) {
+      final list = _guestVersions.putIfAbsent(note.id, () => []);
+      list.insert(0, version);
+      for (final old in versionsToPrune(list, DateTime.now(), versionPolicy)) {
+        list.removeWhere((v) => v.id == old.id);
+      }
+      await _persistGuestVersions();
+      if (!_guestVersionEvents.isClosed) _guestVersionEvents.add(note.id);
+    } else {
+      _send(_versionsOf(note.id).doc(version.id).set(version.toFirestore()),
+          'Saving version');
+      unawaited(_pruneVersions(note.id));
+    }
+    return version;
+  }
+
+  Future<NoteVersion?> _latestVersion(String noteId) async {
+    if (_isGuestMode) {
+      final list = _guestVersions[noteId];
+      return list == null || list.isEmpty ? null : list.first;
+    }
+    try {
+      final snapshot = await _versionsOf(noteId)
+          .orderBy('createdAt', descending: true)
+          .limit(1)
+          .get(const GetOptions(source: Source.cache));
+      if (snapshot.docs.isEmpty) return null;
+      final doc = snapshot.docs.first;
+      return NoteVersion.fromFirestore(doc.data(), doc.id, noteId);
+    } catch (_) {
+      return null; // nothing on this phone to compare with
+    }
+  }
+
+  Future<void> _pruneVersions(String noteId) async {
+    try {
+      final snapshot = await _versionsOf(noteId).get(const GetOptions(source: Source.cache));
+      final all = [
+        for (final doc in snapshot.docs)
+          NoteVersion.fromFirestore(doc.data(), doc.id, noteId),
+      ];
+      for (final old in versionsToPrune(all, DateTime.now(), versionPolicy)) {
+        _send(_versionsOf(noteId).doc(old.id).delete(), 'Removing old version');
+      }
+    } catch (e) {
+      debugPrint('Could not tidy old versions: $e');
+    }
+  }
+
+  /// A note's versions, newest first. Updates as versions are added.
+  Stream<List<NoteVersion>> watchVersions(String noteId) {
+    if (_isGuestMode) return _watchGuestVersions(noteId);
+    return _versionsOf(noteId)
+        .orderBy('createdAt', descending: true)
+        .snapshots()
+        .map((snapshot) => [
+              for (final doc in snapshot.docs)
+                NoteVersion.fromFirestore(doc.data(), doc.id, noteId),
+            ]);
+  }
+
+  Stream<List<NoteVersion>> _watchGuestVersions(String noteId) {
+    List<NoteVersion> current() =>
+        List.unmodifiable(_guestVersions[noteId] ?? const <NoteVersion>[]);
+    late final StreamController<List<NoteVersion>> controller;
+    StreamSubscription<String>? changes;
+    controller = StreamController<List<NoteVersion>>(
+      onListen: () {
+        controller.add(current());
+        changes = _guestVersionEvents.stream
+            .where((id) => id == noteId)
+            .listen((_) => controller.add(current()));
+      },
+      onCancel: () => changes?.cancel(),
+    );
+    return controller.stream;
+  }
+
+  /// Puts an older version's title, text and checklist back.
+  ///
+  /// What is there now is saved as a version first, and no version is ever
+  /// removed by this, so the restore itself can be undone.
+  Future<Note?> restoreVersion(Note current, NoteVersion version) async {
+    await captureVersion(current, reason: VersionReason.beforeRestore);
+    final restored = version.applyTo(current).copyWith(updatedAt: DateTime.now());
+    await updateNote(restored);
+    // The restored text already exists in the history; don't save it again.
+    _lastVersionFingerprint[current.id] = noteFingerprint(restored);
+    final idx = _notes.indexWhere((n) => n.id == current.id);
+    return idx == -1 ? restored : _notes[idx];
   }
 
   // ── Files ────────────────────────────────────────────────────────────────
@@ -675,6 +1123,7 @@ class NotesProvider extends ChangeNotifier {
     if (kIsWeb) return;
     _attachmentSync = AttachmentSyncService(
       notes: () => _notes,
+      afterSync: _afterServerSync,
       resolve: LocalFiles.resolve,
       exists: file_helper.fileExists,
       upload: (item) async {

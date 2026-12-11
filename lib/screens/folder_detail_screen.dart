@@ -1027,7 +1027,7 @@ class _FolderDetailScreenState extends State<FolderDetailScreen> {
       builder: (context) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: Text(l10n.deleteNote),
-        content: Text(l10n.deleteNoteConfirm),
+        content: Text(l10n.moveToTrashConfirm),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
@@ -1037,7 +1037,9 @@ class _FolderDetailScreenState extends State<FolderDetailScreen> {
             onPressed: () {
               Navigator.pop(context);
               notesProvider.deleteNote(note.id);
-              AnimatedNotification.show(context, type: NotificationType.deleted);
+              AnimatedNotification.show(context,
+                  type: NotificationType.deleted,
+                  customMessage: l10n.movedToTrash);
             },
             child: Text(l10n.delete, style: TextStyle(color: Colors.red.shade400)),
           ),

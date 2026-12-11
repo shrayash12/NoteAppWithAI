@@ -791,7 +791,7 @@ class _DrawingScreenState extends State<DrawingScreen> {
       _savedStrokes = 0;
       if (_hasNote) {
         _hasNote = false;
-        await _notes.deleteNote(_noteId);
+        await _notes.discardNote(_noteId);
       }
       return;
     }

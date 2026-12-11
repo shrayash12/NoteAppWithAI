@@ -3,6 +3,10 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../models/note.dart';
 import '../utils/note_autosaver.dart';
+import '../utils/edit_history.dart';
+import '../utils/version_recorder.dart';
+import '../models/note_version.dart';
+import 'version_history_screen.dart';
 import '../providers/notes_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/animated_notification.dart';
@@ -19,6 +23,23 @@ class TextNoteModal extends StatefulWidget {
   State<TextNoteModal> createState() => _TextNoteModalState();
 }
 
+/// Everything in this editor that undo and redo can bring back.
+class _TextEditState {
+  final TextEditingValue title;
+  final TextEditingValue content;
+  final List<String> tags;
+  final String? folderId;
+  const _TextEditState(this.title, this.content, this.tags, this.folderId);
+
+  /// Cursor positions don't count: moving the cursor is not an edit.
+  static bool same(_TextEditState a, _TextEditState b) =>
+      a.title.text == b.title.text &&
+      a.content.text == b.content.text &&
+      a.folderId == b.folderId &&
+      a.tags.length == b.tags.length &&
+      Iterable<int>.generate(a.tags.length).every((i) => a.tags[i] == b.tags[i]);
+}
+
 class _TextNoteModalState extends State<TextNoteModal> {
   late TextEditingController _titleController;
   late TextEditingController _contentController;
@@ -29,6 +50,10 @@ class _TextNoteModalState extends State<TextNoteModal> {
   List<String> _tags = [];
   late final NoteAutosaver _autosave;
   late final AppLifecycleListener _lifecycle;
+  late final EditHistory<_TextEditState> _history;
+  late final VersionRecorder _versions;
+  final ValueNotifier<int> _historyChanged = ValueNotifier(0);
+  bool _applying = false; // true while undo/redo/restore changes the fields
   String _untitled = '';
   String? _selectedFolderId;
   DateTime? _reminderDateTime;
@@ -48,7 +73,14 @@ class _TextNoteModalState extends State<TextNoteModal> {
       draft: _draft,
       create: notes.addNote,
       update: notes.updateNote,
-      delete: notes.deleteNote,
+      delete: notes.discardNote, // an empty draft is not worth keeping in Trash
+    );
+    _versions = VersionRecorder(
+      original: widget.note,
+      capture: (note, reason) async {
+        await notes.captureVersion(note, reason: reason);
+      },
+      policy: notes.versionPolicy,
     );
     _lifecycle = AppLifecycleListener(onInactive: _autosave.flush);
     _titleController = TextEditingController(text: widget.note?.title ?? '');
@@ -62,8 +94,80 @@ class _TextNoteModalState extends State<TextNoteModal> {
       _selectedFolderId = widget.note!.folderId;
       _reminderDateTime = widget.note!.reminderDateTime;
     }
+    _history = EditHistory<_TextEditState>(_snapshot(), same: _TextEditState.same);
     _titleController.addListener(_autosave.schedule);
     _contentController.addListener(_autosave.schedule);
+    _titleController.addListener(_recordEdit);
+    _contentController.addListener(_recordEdit);
+  }
+
+  _TextEditState _snapshot() => _TextEditState(
+        _titleController.value,
+        _contentController.value,
+        List.of(_tags),
+        _selectedFolderId,
+      );
+
+  /// Remembers the editor's current state for undo, and tells the version
+  /// recorder when something really changed.
+  void _recordEdit() {
+    if (_applying) return;
+    final before = _history.current;
+    final after = _snapshot();
+    String? group;
+    var endGroup = false;
+    if (before.title.text != after.title.text) {
+      final kind = classifyTextEdit(before.title.text, after.title.text);
+      group = kind.group == null ? null : 'title:${kind.group}';
+      endGroup = kind.endGroup;
+    } else if (before.content.text != after.content.text) {
+      final kind = classifyTextEdit(before.content.text, after.content.text);
+      group = kind.group == null ? null : 'content:${kind.group}';
+      endGroup = kind.endGroup;
+    }
+    final couldUndo = _history.canUndo, couldRedo = _history.canRedo;
+    _history.record(after, group: group, endGroup: endGroup);
+    if (!_TextEditState.same(before, after)) {
+      _versions.noteChanged(_currentForVersion);
+    }
+    if (couldUndo != _history.canUndo || couldRedo != _history.canRedo) {
+      _historyChanged.value++;
+    }
+  }
+
+  /// Shows [state] in the editor without that counting as a new edit.
+  void _show(_TextEditState from, _TextEditState state) {
+    _applying = true;
+    try {
+      _titleController.value = state.title.copyWith(
+        selection: TextSelection.collapsed(
+            offset: cursorAfterChange(from.title.text, state.title.text)),
+        composing: TextRange.empty,
+      );
+      _contentController.value = state.content.copyWith(
+        selection: TextSelection.collapsed(
+            offset: cursorAfterChange(from.content.text, state.content.text)),
+        composing: TextRange.empty,
+      );
+      _tags = List.of(state.tags);
+      _selectedFolderId = state.folderId;
+    } finally {
+      _applying = false;
+    }
+    setState(() {});
+    _historyChanged.value++;
+  }
+
+  void _undo() {
+    final from = _history.current;
+    final to = _history.undo();
+    if (to != null) _show(from, to);
+  }
+
+  void _redo() {
+    final from = _history.current;
+    final to = _history.redo();
+    if (to != null) _show(from, to);
   }
 
   @override
@@ -77,12 +181,14 @@ class _TextNoteModalState extends State<TextNoteModal> {
   @override
   void setState(VoidCallback fn) {
     super.setState(fn);
+    _recordEdit();
     _autosave.schedule();
   }
 
   @override
   void dispose() {
     _autosave.dispose();
+    _historyChanged.dispose();
     _lifecycle.dispose();
     _titleController.dispose();
     _contentController.dispose();
@@ -152,12 +258,60 @@ class _TextNoteModalState extends State<TextNoteModal> {
     );
   }
 
+  /// The note as it is on screen, ready to be saved as a version. Null while
+  /// a new note is still empty.
+  Note? _currentForVersion() {
+    _autosave.flush();
+    return _autosave.saved;
+  }
+
+  Future<void> _saveVersionNow() async {
+    final l10n = AppLocalizations.of(context);
+    final note = _currentForVersion();
+    if (note == null) return;
+    final saved = await context.read<NotesProvider>().captureVersion(
+          note,
+          reason: VersionReason.manual,
+        );
+    if (!mounted) return;
+    AnimatedNotification.show(
+      context,
+      type: saved == null ? NotificationType.updated : NotificationType.success,
+      customMessage: saved == null ? l10n.noNewChanges : l10n.versionSaved,
+    );
+  }
+
+  Future<void> _openVersionHistory() async {
+    final note = _currentForVersion();
+    if (note == null) return;
+    final restored = await Navigator.of(context).push<Note>(
+      MaterialPageRoute(builder: (_) => VersionHistoryScreen(note: note)),
+    );
+    if (restored == null || !mounted) return;
+    // Show the restored text. It becomes an undoable step, so Undo goes back
+    // to what was there before.
+    final from = _history.current;
+    _applying = true;
+    _titleController.text = restored.title == _untitled ? '' : restored.title;
+    _contentController.text = restored.content;
+    _tags = List.of(restored.tags);
+    _applying = false;
+    _history.record(_snapshot());
+    _historyChanged.value++;
+    setState(() {});
+    _autosave.flush();
+    // Keep the cursor where the text changed.
+    _contentController.selection = TextSelection.collapsed(
+        offset: cursorAfterChange(from.content.text, _contentController.text));
+  }
+
   /// Runs as the editor closes, however it was closed.
   void _finish() {
     // A tag typed but not yet added still counts.
     final tag = _tagController.text.trim();
     if (tag.isNotEmpty && !_tags.contains(tag)) _tags.add(tag);
     _autosave.flush();
+    _versions.finish(_autosave.saved);
     if (!_autosave.hasChanged) return;
     AnimatedNotification.show(
       context,
@@ -271,7 +425,54 @@ class _TextNoteModalState extends State<TextNoteModal> {
                       color: _isLocked ? AppTheme.primaryPurple : AppTheme.getIconColor(context),
                     ),
                   ),
+                  // Undo / redo
+                  ValueListenableBuilder<int>(
+                    valueListenable: _historyChanged,
+                    builder: (context, _, __) => Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          onPressed: _history.canUndo ? _undo : null,
+                          tooltip: l10n.undo,
+                          icon: const Icon(Icons.undo),
+                          color: AppTheme.getIconColor(context),
+                        ),
+                        IconButton(
+                          onPressed: _history.canRedo ? _redo : null,
+                          tooltip: l10n.redo,
+                          icon: const Icon(Icons.redo),
+                          color: AppTheme.getIconColor(context),
+                        ),
+                      ],
+                    ),
+                  ),
                   const Spacer(),
+                  PopupMenuButton<String>(
+                    tooltip: l10n.moreOptions,
+                    icon: Icon(Icons.more_vert, color: AppTheme.getIconColor(context)),
+                    onSelected: (value) {
+                      if (value == 'history') _openVersionHistory();
+                      if (value == 'save_version') _saveVersionNow();
+                    },
+                    itemBuilder: (_) => [
+                      PopupMenuItem(
+                        value: 'history',
+                        child: ListTile(
+                          leading: const Icon(Icons.history),
+                          title: Text(l10n.versionHistory),
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'save_version',
+                        child: ListTile(
+                          leading: const Icon(Icons.bookmark_add_outlined),
+                          title: Text(l10n.saveVersion),
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                      ),
+                    ],
+                  ),
                   // Close button
                   IconButton(
                     onPressed: () => Navigator.pop(context),

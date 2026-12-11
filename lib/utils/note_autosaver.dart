@@ -31,6 +31,9 @@ class NoteAutosaver {
   Timer? _timer;
   bool _hasChanged = false;
 
+  /// The note as last saved, or null if nothing has been saved yet.
+  Note? get saved => _saved;
+
   /// True once something was written.
   bool get hasChanged => _hasChanged;
 

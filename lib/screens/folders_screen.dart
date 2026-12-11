@@ -15,6 +15,7 @@ import '../widgets/lock_bottom_sheet.dart';
 import 'checklist_screen.dart';
 import 'text_note_screen.dart';
 import 'folder_detail_screen.dart';
+import 'trash_screen.dart';
 import '../l10n/app_localizations.dart';
 
 class FoldersScreen extends StatefulWidget {
@@ -117,6 +118,29 @@ class _FoldersScreenState extends State<FoldersScreen> {
               onViewToggle: () => notesProvider.toggleGridView(),
               onFilterTap: () => showFilterBottomSheet(context),
               hasActiveFilters: notesProvider.hasActiveFilters,
+            ),
+
+            // Recently Deleted
+            Material(
+              color: AppTheme.getBackgroundColor(context),
+              child: ListTile(
+                leading: Icon(Icons.delete_outline,
+                    color: AppTheme.getIconColor(context)),
+                title: Text(l10n.trashTitle),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (notesProvider.trashCount > 0)
+                      Text('${notesProvider.trashCount}',
+                          style: TextStyle(
+                              color: AppTheme.getTextSecondaryColor(context))),
+                    const Icon(Icons.chevron_right),
+                  ],
+                ),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const TrashScreen()),
+                ),
+              ),
             ),
 
             // Drop target folders - always visible

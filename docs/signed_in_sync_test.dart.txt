@@ -1,0 +1,181 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:smartnotes_app/models/note.dart';
+import 'package:smartnotes_app/models/note_version.dart';
+import 'package:smartnotes_app/providers/notes_provider.dart';
+
+Note _note(String id, {String content = 'Body', String? voice}) => Note(
+      id: id,
+      title: 'T',
+      content: content,
+      type: NoteType.text,
+      createdAt: DateTime(2026, 1, 1),
+      updatedAt: DateTime(2026, 1, 1),
+      voicePath: voice,
+    );
+
+Future<void> pumpEvents() => Future<void>.delayed(const Duration(milliseconds: 50));
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late FakeFirebaseFirestore db;
+  late List<String> deletedFiles;
+  late NotesProvider p;
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({'notifications': false});
+    db = FakeFirebaseFirestore();
+    deletedFiles = [];
+    p = NotesProvider(firestore: db, deleteRemoteFile: (u) async => deletedFiles.add(u));
+    await p.loadNotes(userId: 'u1');
+    await pumpEvents();
+  });
+
+  CollectionReference<Map<String, dynamic>> notes() => db.collection('users').doc('u1').collection('notes');
+
+  test('add, delete moves to trash in the cloud with timestamp', () async {
+    await p.addNote(_note('a'));
+    await pumpEvents();
+    expect(p.notes.single.id, 'a');
+    await p.deleteNote('a');
+    await pumpEvents();
+    expect(p.notes, isEmpty);
+    expect(p.trash.single.id, 'a');
+    final doc = await notes().doc('a').get();
+    expect(doc.data()!['deletedAt'], isNotNull);
+    expect(doc.data()!['content'], 'Body'); // content kept
+  });
+
+  test('restore clears the marker', () async {
+    await p.addNote(_note('a'));
+    await pumpEvents();
+    await p.deleteNote('a');
+    await pumpEvents();
+    await p.restoreFromTrash('a');
+    await pumpEvents();
+    expect(p.trash, isEmpty);
+    expect(p.notes.single.id, 'a');
+    expect((await notes().doc('a').get()).data()!.containsKey('deletedAt'), isFalse);
+  });
+
+  test('a stale update from another device does not undelete a note', () async {
+    await p.addNote(_note('a'));
+    await pumpEvents();
+    await p.deleteNote('a');
+    await pumpEvents();
+    await p.updateNote(_note('a', content: 'stale edit')); // trashed note: not in _notes
+    await pumpEvents();
+    final data = (await notes().doc('a').get()).data()!;
+    expect(data['deletedAt'], isNotNull);
+  });
+
+  test('revision goes up by one only when text changes', () async {
+    await p.addNote(_note('a'));
+    await pumpEvents();
+    await p.updateNote(_note('a', content: 'two'));
+    await pumpEvents();
+    expect((await notes().doc('a').get()).data()!['revision'], 1);
+    await p.updateNote(_note('a', content: 'two').copyWith(isFavorite: true));
+    await pumpEvents();
+    expect((await notes().doc('a').get()).data()!['revision'], 1);
+  });
+
+  test('versions are stored under the note, per user', () async {
+    await p.addNote(_note('a'));
+    await pumpEvents();
+    await p.captureVersion(_note('a', content: 'v1'), reason: VersionReason.manual);
+    await pumpEvents();
+    final mine = await notes().doc('a').collection('versions').get();
+    expect(mine.docs.single.data()['content'], 'v1');
+    final other = await db.collection('users').doc('u2').collection('notes').doc('a').collection('versions').get();
+    expect(other.docs, isEmpty);
+    expect((await p.watchVersions('a').first).single.content, 'v1');
+  });
+
+  test('restoring a version in the cloud keeps the current text as a version', () async {
+    await p.addNote(_note('a', content: 'old'));
+    await pumpEvents();
+    await p.captureVersion(_note('a', content: 'old'));
+    await p.updateNote(_note('a', content: 'new'));
+    await pumpEvents();
+    final old = (await p.watchVersions('a').first).single;
+    await p.restoreVersion(p.notes.single, old);
+    await pumpEvents();
+    expect(p.notes.single.content, 'old');
+    final all = await notes().doc('a').collection('versions').get();
+    expect(all.docs.map((d) => d.data()['content']), containsAll(['old', 'new']));
+  });
+
+  test('permanent delete removes note, versions and cloud files', () async {
+    await p.addNote(_note('a', voice: 'https://firebasestorage.googleapis.com/v0/b/x/o/voice%2Fv.m4a?alt=media&token=t'));
+    await pumpEvents();
+    await p.captureVersion(_note('a', content: 'v1'));
+    await pumpEvents();
+    await p.deleteNote('a');
+    await pumpEvents();
+    await p.deletePermanently('a');
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect((await notes().doc('a').get()).exists, isFalse);
+    expect((await notes().doc('a').collection('versions').get()).docs, isEmpty);
+    expect(deletedFiles, hasLength(1));
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getStringList('purge_queue_u1') ?? [], isEmpty);
+  });
+
+  test('a purge that fails offline stays queued and is retried', () async {
+    await p.clearOnSignOut(); // only this provider may work on the queue
+    var offline = true;
+    final q = NotesProvider(
+      firestore: db,
+      deleteRemoteFile: (u) async {
+        if (offline) throw Exception('offline');
+        deletedFiles.add(u);
+      },
+    );
+    await q.loadNotes(userId: 'u1');
+    await pumpEvents();
+    await q.addNote(_note('a', voice: 'https://firebasestorage.googleapis.com/v0/b/x/o/voice%2Fv.m4a?alt=media&token=t'));
+    await pumpEvents();
+    await q.deleteNote('a');
+    await pumpEvents();
+    await q.deletePermanently('a');
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getStringList('purge_queue_u1'), hasLength(1)); // not forgotten
+    expect(deletedFiles, isEmpty);
+    offline = false;
+    await q.addNote(_note('b')); // any later sync pass
+    await pumpEvents();
+    await q.deleteNote('b');
+    await pumpEvents();
+    await q.deletePermanently('b');
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(deletedFiles, hasLength(1)); // the earlier file is gone now
+  });
+
+  test('30-day cleanup removes only old notes, after the server answered', () async {
+    final old = DateTime.now().subtract(const Duration(days: 31));
+    final fresh = DateTime.now().subtract(const Duration(days: 2));
+    await notes().doc('old').set(_note('old').toFirestoreForCreate()..['deletedAt'] = Timestamp.fromDate(old));
+    await notes().doc('fresh').set(_note('fresh').toFirestoreForCreate()..['deletedAt'] = Timestamp.fromDate(fresh));
+    await pumpEvents();
+    await p.purgeExpired();
+    await pumpEvents();
+    expect(p.trash.map((n) => n.id), ['fresh']);
+    expect((await notes().doc('old').get()).exists, isFalse);
+  });
+
+  test('signing out and in as another user shows only that user\'s data', () async {
+    await p.addNote(_note('a'));
+    await p.captureVersion(_note('a', content: 'secret'));
+    await pumpEvents();
+    await p.clearOnSignOut();
+    await p.loadNotes(userId: 'u2');
+    await pumpEvents();
+    expect(p.notes, isEmpty);
+    expect(p.trash, isEmpty);
+    expect(await p.watchVersions('a').first, isEmpty);
+  });
+}

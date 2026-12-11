@@ -4,6 +4,10 @@ import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 import '../models/note.dart';
 import '../utils/note_autosaver.dart';
+import '../utils/edit_history.dart';
+import '../utils/version_recorder.dart';
+import '../models/note_version.dart';
+import 'version_history_screen.dart';
 import '../l10n/app_localizations.dart';
 import '../providers/notes_provider.dart';
 import '../theme/app_theme.dart';
@@ -18,6 +22,23 @@ class ChecklistModal extends StatefulWidget {
   State<ChecklistModal> createState() => _ChecklistModalState();
 }
 
+/// Everything in this editor that undo and redo can bring back.
+class _ChecklistEditState {
+  final TextEditingValue title;
+  final List<ChecklistItem> items;
+  final String? folderId;
+  const _ChecklistEditState(this.title, this.items, this.folderId);
+
+  static bool same(_ChecklistEditState a, _ChecklistEditState b) =>
+      a.title.text == b.title.text &&
+      a.folderId == b.folderId &&
+      a.items.length == b.items.length &&
+      Iterable<int>.generate(a.items.length).every((i) =>
+          a.items[i].id == b.items[i].id &&
+          a.items[i].text == b.items[i].text &&
+          a.items[i].isChecked == b.items[i].isChecked);
+}
+
 class _ChecklistModalState extends State<ChecklistModal> {
   late TextEditingController _titleController;
   late TextEditingController _newItemController;
@@ -29,6 +50,10 @@ class _ChecklistModalState extends State<ChecklistModal> {
   final String _newId = const Uuid().v4();
   String? _selectedFolderId;
   DateTime? _reminderDateTime;
+  late final EditHistory<_ChecklistEditState> _history;
+  late final VersionRecorder _versions;
+  final ValueNotifier<int> _historyChanged = ValueNotifier(0);
+  bool _applying = false; // true while undo/redo/restore changes the fields
 
   // Folders that users can assign notes to
   static final List<Folder> _assignableFolders = Folder.defaultFolders
@@ -44,7 +69,14 @@ class _ChecklistModalState extends State<ChecklistModal> {
       draft: _draft,
       create: notes.addNote,
       update: notes.updateNote,
-      delete: notes.deleteNote,
+      delete: notes.discardNote, // an empty draft is not worth keeping in Trash
+    );
+    _versions = VersionRecorder(
+      original: widget.note,
+      capture: (note, reason) async {
+        await notes.captureVersion(note, reason: reason);
+      },
+      policy: notes.versionPolicy,
     );
     _lifecycle = AppLifecycleListener(onInactive: _autosave.flush);
     _titleController = TextEditingController(text: widget.note?.title ?? '');
@@ -59,7 +91,107 @@ class _ChecklistModalState extends State<ChecklistModal> {
       _selectedFolderId = widget.note!.folderId;
       _reminderDateTime = widget.note!.reminderDateTime;
     }
+    _history = EditHistory<_ChecklistEditState>(_snapshot(), same: _ChecklistEditState.same);
     _titleController.addListener(_autosave.schedule);
+    _titleController.addListener(_recordEdit);
+  }
+
+  _ChecklistEditState _snapshot() => _ChecklistEditState(
+        _titleController.value,
+        List.of(_items),
+        _selectedFolderId,
+      );
+
+  /// Remembers the editor's current state for undo, and tells the version
+  /// recorder when something really changed.
+  void _recordEdit() {
+    if (_applying) return;
+    final before = _history.current;
+    final after = _snapshot();
+    String? group;
+    var endGroup = false;
+    if (before.title.text != after.title.text) {
+      final kind = classifyTextEdit(before.title.text, after.title.text);
+      group = kind.group == null ? null : 'title:${kind.group}';
+      endGroup = kind.endGroup;
+    }
+    final couldUndo = _history.canUndo, couldRedo = _history.canRedo;
+    _history.record(after, group: group, endGroup: endGroup);
+    if (!_ChecklistEditState.same(before, after)) {
+      _versions.noteChanged(_currentForVersion);
+    }
+    if (couldUndo != _history.canUndo || couldRedo != _history.canRedo) {
+      _historyChanged.value++;
+    }
+  }
+
+  void _show(_ChecklistEditState from, _ChecklistEditState state) {
+    _applying = true;
+    try {
+      _titleController.value = state.title.copyWith(
+        selection: TextSelection.collapsed(
+            offset: cursorAfterChange(from.title.text, state.title.text)),
+        composing: TextRange.empty,
+      );
+      _items = List.of(state.items);
+      _selectedFolderId = state.folderId;
+    } finally {
+      _applying = false;
+    }
+    setState(() {});
+    _historyChanged.value++;
+  }
+
+  void _undo() {
+    final from = _history.current;
+    final to = _history.undo();
+    if (to != null) _show(from, to);
+  }
+
+  void _redo() {
+    final from = _history.current;
+    final to = _history.redo();
+    if (to != null) _show(from, to);
+  }
+
+  Note? _currentForVersion() {
+    _autosave.flush();
+    return _autosave.saved;
+  }
+
+  Future<void> _saveVersionNow() async {
+    final l10n = AppLocalizations.of(context);
+    final note = _currentForVersion();
+    if (note == null) return;
+    final saved = await context.read<NotesProvider>().captureVersion(
+          note,
+          reason: VersionReason.manual,
+        );
+    if (!mounted) return;
+    AnimatedNotification.show(
+      context,
+      type: saved == null ? NotificationType.updated : NotificationType.success,
+      customMessage: saved == null ? l10n.noNewChanges : l10n.versionSaved,
+    );
+  }
+
+  Future<void> _openVersionHistory() async {
+    final note = _currentForVersion();
+    if (note == null) return;
+    final restored = await Navigator.of(context).push<Note>(
+      MaterialPageRoute(builder: (_) => VersionHistoryScreen(note: note)),
+    );
+    if (restored == null || !mounted) return;
+    // Show the restored items. This is an undoable step.
+    _applying = true;
+    _titleController.text =
+        restored.title == 'Untitled Checklist' ? '' : restored.title;
+    _items = List.of(restored.checklistItems ?? const []);
+    _applying = false;
+    _history.record(_snapshot());
+    _historyChanged.value++;
+    setState(() {});
+    _autosave.flush();
   }
 
   // Every setState here is a possible edit; the autosaver ignores the ones
@@ -67,12 +199,14 @@ class _ChecklistModalState extends State<ChecklistModal> {
   @override
   void setState(VoidCallback fn) {
     super.setState(fn);
+    _recordEdit();
     _autosave.schedule();
   }
 
   @override
   void dispose() {
     _autosave.dispose();
+    _historyChanged.dispose();
     _lifecycle.dispose();
     _titleController.dispose();
     _newItemController.dispose();
@@ -163,6 +297,7 @@ class _ChecklistModalState extends State<ChecklistModal> {
       _items.add(ChecklistItem(id: const Uuid().v4(), text: text, isChecked: false));
     }
     _autosave.flush();
+    _versions.finish(_autosave.saved);
     if (!_autosave.hasChanged) return;
     AnimatedNotification.show(
       context,
@@ -249,6 +384,60 @@ class _ChecklistModalState extends State<ChecklistModal> {
                   ),
                 ],
               ),
+            ),
+            // Undo / redo / version history
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Builder(builder: (context) {
+                final l10n = AppLocalizations.of(context);
+                return ValueListenableBuilder<int>(
+                  valueListenable: _historyChanged,
+                  builder: (context, _, __) => Row(
+                    children: [
+                      IconButton(
+                        onPressed: _history.canUndo ? _undo : null,
+                        tooltip: l10n.undo,
+                        icon: const Icon(Icons.undo),
+                        color: AppTheme.getIconColor(context),
+                      ),
+                      IconButton(
+                        onPressed: _history.canRedo ? _redo : null,
+                        tooltip: l10n.redo,
+                        icon: const Icon(Icons.redo),
+                        color: AppTheme.getIconColor(context),
+                      ),
+                      const Spacer(),
+                      PopupMenuButton<String>(
+                        tooltip: l10n.moreOptions,
+                        icon: Icon(Icons.more_vert,
+                            color: AppTheme.getIconColor(context)),
+                        onSelected: (value) {
+                          if (value == 'history') _openVersionHistory();
+                          if (value == 'save_version') _saveVersionNow();
+                        },
+                        itemBuilder: (_) => [
+                          PopupMenuItem(
+                            value: 'history',
+                            child: ListTile(
+                              leading: const Icon(Icons.history),
+                              title: Text(l10n.versionHistory),
+                              contentPadding: EdgeInsets.zero,
+                            ),
+                          ),
+                          PopupMenuItem(
+                            value: 'save_version',
+                            child: ListTile(
+                              leading: const Icon(Icons.bookmark_add_outlined),
+                              title: Text(l10n.saveVersion),
+                              contentPadding: EdgeInsets.zero,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                );
+              }),
             ),
 
             // Content area

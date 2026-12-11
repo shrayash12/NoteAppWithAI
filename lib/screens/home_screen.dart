@@ -869,7 +869,7 @@ class _HomeScreenState extends State<HomeScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.deleteNote),
-        content: Text(l10n.deleteNoteConfirm),
+        content: Text(l10n.moveToTrashConfirm),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
@@ -879,7 +879,9 @@ class _HomeScreenState extends State<HomeScreen> {
             onPressed: () {
               notesProvider.deleteNote(note.id);
               Navigator.pop(context);
-              AnimatedNotification.show(context, type: NotificationType.deleted);
+              AnimatedNotification.show(context,
+                  type: NotificationType.deleted,
+                  customMessage: l10n.movedToTrash);
             },
             child: Text(l10n.delete, style: const TextStyle(color: Colors.red)),
           ),
