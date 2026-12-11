@@ -1,0 +1,23 @@
+// Recommended Cloud Storage rules for SmartNotes backups. NOT deployed by this
+// repo (firebase.json does not reference this file). Merge it into the rules
+// currently deployed in the Firebase console, keeping the existing rules for
+// photos, voice notes, drawings and PDFs.
+//
+// Backup files are encrypted on the phone before upload, and live at
+//   backups/{uid}/{backupId}.snbk
+// Only the signed-in owner can read, write or delete their own files. Files
+// can't be changed once written in a way that matters: the app checks the
+// size and checksum itself before marking a backup complete.
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /backups/{userId}/{fileName} {
+      allow read, delete: if request.auth != null && request.auth.uid == userId;
+      allow write: if request.auth != null
+                   && request.auth.uid == userId
+                   && fileName.matches('[A-Za-z0-9_-]{1,128}[.]snbk')
+                   && request.resource.size < 2 * 1024 * 1024 * 1024
+                   && request.resource.contentType == 'application/octet-stream';
+    }
+  }
+}

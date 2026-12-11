@@ -8,6 +8,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'firebase_options.dart';
+import 'backup/backup_controller.dart';
 import 'l10n/app_localizations.dart';
 import 'models/note.dart';
 import 'providers/notes_provider.dart';
@@ -105,6 +106,7 @@ class SmartNotesApp extends StatelessWidget {
         ),
         ChangeNotifierProvider(create: (_) => LocaleProvider()),
         ChangeNotifierProvider(create: (_) => UsageProvider()),
+        ChangeNotifierProvider(create: (_) => BackupController()),
       ],
       child: Consumer2<NotesProvider, LocaleProvider>(
         builder: (context, notesProvider, localeProvider, child) {

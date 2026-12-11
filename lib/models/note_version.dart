@@ -20,6 +20,9 @@ class VersionReason {
 
   /// A copy kept when a conflict between two devices was resolved.
   static const conflict = 'conflict';
+
+  /// A copy kept when a backup was restored over, or next to, a newer note.
+  static const backup = 'backup';
 }
 
 /// A saved copy of a note's title, text and checklist at one moment.

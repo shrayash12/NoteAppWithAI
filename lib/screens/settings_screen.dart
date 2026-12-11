@@ -19,6 +19,7 @@ import '../widgets/lock_bottom_sheet.dart';
 import '../widgets/sync_status_chip.dart';
 import '../models/sync_status.dart';
 import 'sync_status_screen.dart';
+import 'backup_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -372,6 +373,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         onTap: () => Navigator.of(context).push(
                           MaterialPageRoute(
                               builder: (_) => const SyncStatusScreen()),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    // Backup & recovery
+                    Container(
+                      decoration: BoxDecoration(
+                        color: cardColor,
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: _SettingsTile(
+                        icon: Icons.backup_outlined,
+                        title: 'Security & Backup',
+                        subtitle: 'Encrypted backups, restore, recovery key',
+                        iconColor: iconColor,
+                        textColor: textPrimary,
+                        trailing: Icon(Icons.chevron_right, color: textSecondary),
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(builder: (_) => const BackupScreen()),
                         ),
                       ),
                     ),

@@ -57,6 +57,14 @@
 	<string>Used to attach photos from your library to your notes</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Used to transcribe your voice notes for Smart Voice Note</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>smartnotes.backup.periodic</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

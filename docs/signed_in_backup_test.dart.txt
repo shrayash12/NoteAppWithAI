@@ -1,0 +1,177 @@
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:smartnotes_app/backup/backup_crypto.dart';
+import 'package:smartnotes_app/backup/backup_data.dart';
+import 'package:smartnotes_app/backup/backup_keys.dart';
+import 'package:smartnotes_app/backup/backup_service.dart';
+import 'package:smartnotes_app/backup/device_integration.dart';
+import 'package:smartnotes_app/backup/restore_planner.dart';
+import 'package:smartnotes_app/backup/restore_service.dart';
+import 'package:smartnotes_app/models/note.dart';
+import 'package:smartnotes_app/models/note_version.dart';
+import 'package:smartnotes_app/utils/local_files.dart';
+
+import 'fakes.dart';
+
+const _fast = Argon2Settings(memoryKiB: 64, iterations: 1, parallelism: 1);
+
+/// The Firestore pieces (reading a snapshot, writing a restore) against a
+/// Firestore stand-in, so the real queries and field names are exercised.
+void main() {
+  late Directory docs;
+  late FakeCloud cloud;
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({
+      'notifications': false,
+      'darkMode': true,
+      'themeColorIndex': 5,
+      'appLock': true, // must NOT be backed up
+      'notes_custom_order': ['b', 'a'],
+    });
+    docs = Directory.systemTemp.createTempSync('docs');
+    LocalFiles.directory = docs.path;
+    cloud = FakeCloud()..signedInAs = 'alice';
+  });
+  tearDown(() => docs.deleteSync(recursive: true));
+
+  Future<void> seed(FakeFirebaseFirestore db, String uid) async {
+    final notes = db.collection('users').doc(uid).collection('notes');
+    await notes.doc('a').set({
+      ...makeNote('a', title: 'Alpha', content: 'first', revision: 3).toFirestoreForCreate(),
+    });
+    await notes.doc('b').set({
+      ...makeNote('b', title: 'Beta', deleted: DateTime.utc(2026, 8, 8), revision: 2).toFirestoreForCreate(),
+    });
+    await notes.doc('a').collection('versions').doc('v1').set(
+        NoteVersion(id: 'v1', noteId: 'a', title: 'Alpha old', content: 'older', createdAt: DateTime.utc(2026, 2, 2))
+            .toFirestore());
+    await notes.doc('c').set(makeNote('c', title: 'never edited', revision: 0).toFirestoreForCreate());
+  }
+
+  test('the snapshot holds notes, trash, versions and settings, and leaves out security settings', () async {
+    final db = FakeFirebaseFirestore();
+    await seed(db, 'alice');
+    final data = await FirestoreBackupSource('alice', firestore: db).read();
+    expect(data.notes.map((n) => n.id).toSet(), {'a', 'b', 'c'});
+    expect(data.notes.firstWhere((n) => n.id == 'b').isDeleted, isTrue);
+    expect(data.versions['a']!.single.content, 'older');
+    expect(data.versions.containsKey('c'), isFalse); // revision 0: never edited
+    expect(data.settings['darkMode'], true);
+    expect(data.settings.containsKey('appLock'), isFalse);
+    expect(data.settings['notes_custom_order'], ['b', 'a']);
+  });
+
+  test("one account's snapshot never includes another account's notes", () async {
+    final db = FakeFirebaseFirestore();
+    await seed(db, 'alice');
+    await db.collection('users').doc('bob').collection('notes').doc('x').set(makeNote('x').toFirestoreForCreate());
+    final data = await FirestoreBackupSource('alice', firestore: db).read();
+    expect(data.notes.any((n) => n.id == 'x'), isFalse);
+  });
+
+  test('full cycle: back up a phone, restore on a new empty phone, everything matches', () async {
+    final oldDb = FakeFirebaseFirestore();
+    await seed(oldDb, 'alice');
+    final keys = BackupKeyManager(cloud: cloud, store: MemoryKeyStore(), crypto: BackupCrypto(argon2: _fast));
+    final pending = await keys.beginSetup('alice');
+    await keys.confirmSetup('alice', pending, pending.text);
+    final service = BackupService(
+      cloud: cloud,
+      keys: keys,
+      sourceFor: (u) => FirestoreBackupSource(u, firestore: oldDb),
+      connectivity: FakeConnectivity(),
+      attachments: MemoryAttachments(),
+    );
+    await service.start('alice');
+    expect(await service.backUp(), BackupOutcome.done);
+    expect(service.latest!.noteCount, 2);
+    expect(service.latest!.trashedCount, 1);
+
+    // A brand new phone: its own empty Firestore cache and key storage.
+    final newDb = FakeFirebaseFirestore();
+    final newKeys = BackupKeyManager(cloud: cloud, store: MemoryKeyStore(), crypto: BackupCrypto(argon2: _fast));
+    await newKeys.unlock('alice', pending.text);
+    SharedPreferences.setMockInitialValues({'notifications': false});
+    final restore = RestoreService(
+      cloud: cloud,
+      keys: newKeys,
+      target: FirestoreRestoreTarget('alice', firestore: newDb),
+    );
+    final staged = await restore.stage('alice', service.latest!);
+    final plan = await restore.plan(staged, RestoreMode.merge);
+    final result = await restore.apply('alice', staged, plan);
+    expect(result.added, 3);
+
+    final restored = await FirestoreBackupSource('alice', firestore: newDb).read();
+    expect(restored.notes.length, 3);
+    final a = restored.notes.firstWhere((n) => n.id == 'a');
+    expect((a.title, a.content), ('Alpha', 'first'));
+    expect(restored.notes.firstWhere((n) => n.id == 'b').deletedAt!.toUtc(), DateTime.utc(2026, 8, 8));
+    expect(restored.versions['a']!.single.title, 'Alpha old');
+    expect(restored.settings['darkMode'], true);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getStringList('notes_custom_order'), ['b', 'a']);
+    expect(prefs.getBool('appLock'), isNull);
+
+    // Run again: nothing is added twice.
+    final again = await restore.stage('alice', service.latest!);
+    final plan2 = await restore.plan(again, RestoreMode.merge);
+    expect(plan2.toAdd, 0);
+    expect(plan2.unchanged, 3);
+    await restore.discard(again);
+  });
+
+  test('overwriting a note names the revision it was based on, so the sync conflict check can catch races', () async {
+    final db = FakeFirebaseFirestore();
+    await seed(db, 'alice');
+    final target = FirestoreRestoreTarget('alice', firestore: db);
+    final current = (await target.currentNotes()).firstWhere((n) => n.id == 'a');
+    final w = RestoreWrites()
+      ..versions.add(NoteVersion(
+          id: 'keep1', noteId: 'a', title: current.title, content: current.content, createdAt: DateTime.utc(2026, 9, 9)))
+      ..overwrite.add((note: makeNote('a', title: 'From backup', content: 'old'), current: current));
+    await target.write(w);
+    final doc = (await db.collection('users').doc('alice').collection('notes').doc('a').get()).data()!;
+    expect(doc['title'], 'From backup');
+    expect(doc['baseRevision'], 3); // the revision this phone had seen
+    expect(doc['revision'], 4); // incremented, like any edit
+    expect(doc.containsKey('deletedAt'), isFalse); // the backup's note was not deleted
+    final v = await db.collection('users').doc('alice').collection('notes').doc('a').collection('versions').doc('keep1').get();
+    expect(v.data()!['content'], 'first'); // the text it replaced is kept
+  });
+
+  test('replace mode moves notes that are not in the backup to Recently Deleted', () async {
+    final db = FakeFirebaseFirestore();
+    await seed(db, 'alice');
+    final target = FirestoreRestoreTarget('alice', firestore: db);
+    final c = (await target.currentNotes()).firstWhere((n) => n.id == 'c');
+    await target.write(RestoreWrites()..trash.add(c));
+    final doc = (await db.collection('users').doc('alice').collection('notes').doc('c').get()).data()!;
+    expect(doc['deletedAt'], isA<Timestamp>());
+    expect(doc['title'], 'never edited'); // content untouched
+    expect(doc['baseRevision'], 0);
+  });
+
+  test('more than one batch of writes is handled', () async {
+    final db = FakeFirebaseFirestore();
+    final target = FirestoreRestoreTarget('alice', firestore: db, batchSize: 3);
+    final w = RestoreWrites();
+    for (var i = 0; i < 10; i++) {
+      w.create.add(makeNote('n$i'));
+    }
+    await target.write(w);
+    expect((await target.currentNotes()).length, 10);
+  });
+
+  test('restored attachment is written under the app folder and the note points to it', () async {
+    final target = FirestoreRestoreTarget('alice', firestore: FakeFirebaseFirestore());
+    final path = await target.storeFile('rec_9.m4a', Uint8List.fromList([9, 9, 9]));
+    expect(path, '${docs.path}/rec_9.m4a');
+    expect(File(path).readAsBytesSync(), [9, 9, 9]);
+  });
+}

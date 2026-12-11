@@ -6,6 +6,12 @@
 //  - versions live at users/{uid}/notes/{noteId}/versions/{versionId}
 //  - only the signed-in owner may read or write them
 //  - the app also deletes them (permanent delete, keeping the newest 30)
+//
+// What matters for Backups (see docs/BACKUP_AND_RECOVERY.md):
+//  - backup records live at users/{uid}/backups/{backupId}  (no note text)
+//  - the locked master key lives at users/{uid}/security/backupKey
+//  - both are covered by the owner-only rule below. Check that the DEPLOYED
+//    rules do not stop the app writing to those two paths.
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {

@@ -1,6 +1,7 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../backup/backup_controller.dart';
 import '../providers/notes_provider.dart';
 import '../providers/usage_provider.dart';
 import '../services/subscription_service.dart';
@@ -29,7 +30,9 @@ class _AuthWrapperState extends State<AuthWrapper> {
       setState(() => _splashDone = true);
       // If a user was already detected during splash, load their notes now
       if (_pendingUser != null) {
-        context.read<NotesProvider>().loadNotes(userId: _pendingUser!.uid);
+        final notes = context.read<NotesProvider>();
+        notes.loadNotes(userId: _pendingUser!.uid);
+        context.read<BackupController>().attach(_pendingUser!.uid, notes);
       }
     });
 
@@ -47,12 +50,14 @@ class _AuthWrapperState extends State<AuthWrapper> {
         if (_splashDone) {
           // Splash already done — load immediately (e.g. user just signed in)
           notesProvider.loadNotes(userId: user.uid);
+          context.read<BackupController>().attach(user.uid, notesProvider);
         } else {
           // Still showing splash — defer until splash completes
           _pendingUser = user;
         }
       } else {
         _pendingUser = null;
+        context.read<BackupController>().detach();
         // Guests never sign in to Firebase, so this stream also fires with
         // a null user for them — don't wipe their just-loaded local notes.
         if (!notesProvider.isGuestMode) {
