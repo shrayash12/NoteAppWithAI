@@ -1,5 +1,7 @@
 import * as admin from "firebase-admin";
 import {onCall, onRequest, HttpsError} from "firebase-functions/v2/https";
+import {onDocumentWritten} from "firebase-functions/v2/firestore";
+import {DELETE_FIELD, Doc, isConflict, planConflict} from "./conflict";
 import {defineSecret} from "firebase-functions/params";
 import {GoogleGenerativeAI} from "@google/generative-ai";
 import {
@@ -250,5 +252,63 @@ export const revenueCatWebhook = onRequest(
       console.error("Failed to process RevenueCat webhook", e);
       res.status(500).send("Internal error");
     }
+  }
+);
+
+/** Turns the markers in a plan into real Firestore values. */
+function toFirestoreValues(fields: Doc): Doc {
+  const out: Doc = {};
+  for (const [key, value] of Object.entries(fields)) {
+    out[key] = value === DELETE_FIELD ?
+      admin.firestore.FieldValue.delete() : value;
+  }
+  return out;
+}
+
+/**
+ * Catches edits made on two devices from the same revision.
+ *
+ * Neither edit is lost: the earlier one stays as the note, the later one is
+ * kept in users/{uid}/notes/{noteId}/conflicts until the person chooses. Note
+ * text is never written to the logs.
+ */
+export const onNoteWritten = onDocumentWritten(
+  "users/{uid}/notes/{noteId}",
+  async (event) => {
+    const before = event.data?.before.data() as Doc | undefined;
+    const after = event.data?.after.data() as Doc | undefined;
+    if (!before || !after || !isConflict(before, after)) return;
+
+    const db = admin.firestore();
+    const noteRef = event.data!.after.ref;
+    await db.runTransaction(async (tx) => {
+      const [currentSnap, openSnap] = await Promise.all([
+        tx.get(noteRef),
+        tx.get(noteRef.collection("conflicts").where("status", "==", "open")),
+      ]);
+      const plan = planConflict(
+        before,
+        after,
+        currentSnap.exists ? currentSnap.data() as Doc : undefined,
+        openSnap.docs.map((d) => ({id: d.id, data: d.data() as Doc})),
+        event.id
+      );
+      if (plan.conflict) {
+        const ref = noteRef.collection("conflicts").doc(plan.conflict.id);
+        if (plan.conflict.isNew) {
+          tx.create(ref, {
+            ...plan.conflict.data,
+            detectedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+        } else {
+          tx.update(ref, plan.conflict.data);
+        }
+      }
+      if (plan.note) tx.update(noteRef, toFirestoreValues(plan.note));
+    });
+    console.log(
+      `Conflict recorded for a note of user ${event.params.uid}: ` +
+      `base ${after.baseRevision}, was ${before.revision}`
+    );
   }
 );

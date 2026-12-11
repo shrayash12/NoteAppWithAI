@@ -17,6 +17,9 @@ class VersionReason {
   static const exit = 'exit';
   static const manual = 'manual';
   static const beforeRestore = 'before_restore';
+
+  /// A copy kept when a conflict between two devices was resolved.
+  static const conflict = 'conflict';
 }
 
 /// A saved copy of a note's title, text and checklist at one moment.

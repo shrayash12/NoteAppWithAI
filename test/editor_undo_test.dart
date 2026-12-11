@@ -23,7 +23,7 @@ class _FakeNotes extends NotesProvider {
 
   @override
   Future<NoteVersion?> captureVersion(Note note,
-      {String reason = VersionReason.periodic}) async {
+      {String reason = VersionReason.periodic, String? deviceName}) async {
     versions.add('$reason:${note.title}/${note.content}');
     return null;
   }

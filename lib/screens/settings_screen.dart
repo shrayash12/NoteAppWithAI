@@ -16,6 +16,9 @@ import '../utils/app_lock_service.dart';
 import '../utils/storage_helper.dart';
 import '../services/account_service.dart';
 import '../widgets/lock_bottom_sheet.dart';
+import '../widgets/sync_status_chip.dart';
+import '../models/sync_status.dart';
+import 'sync_status_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -341,6 +344,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             onTap: () => _showThemeColorPicker(context),
                           ),
                         ],
+                      ),
+                    ),
+                    const SizedBox(height: 24),
+                    // Sync
+                    Container(
+                      decoration: BoxDecoration(
+                        color: cardColor,
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: _SettingsTile(
+                        icon: Icons.sync,
+                        title: l10n.syncStatusTitle,
+                        iconColor: iconColor,
+                        textColor: textPrimary,
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SyncStatusLabel(
+                              status: notesProvider.isGuestMode
+                                  ? SyncStatus.localSaved
+                                  : notesProvider.syncSummary.overall,
+                            ),
+                            Icon(Icons.chevron_right, color: textSecondary),
+                          ],
+                        ),
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                              builder: (_) => const SyncStatusScreen()),
+                        ),
                       ),
                     ),
                     const SizedBox(height: 24),

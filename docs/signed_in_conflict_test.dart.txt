@@ -1,0 +1,416 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:smartnotes_app/models/note.dart';
+import 'package:smartnotes_app/models/note_conflict.dart';
+import 'package:smartnotes_app/models/note_version.dart';
+import 'package:smartnotes_app/models/sync_status.dart';
+import 'package:smartnotes_app/providers/notes_provider.dart';
+import 'package:smartnotes_app/services/network_monitor.dart';
+
+Note _note(String id, {String content = 'Body', int revision = 0}) => Note(
+      id: id,
+      title: 'T',
+      content: content,
+      type: NoteType.text,
+      createdAt: DateTime(2026, 1, 1),
+      updatedAt: DateTime(2026, 1, 1),
+      revision: revision,
+    );
+
+Future<void> pump() => Future<void>.delayed(const Duration(milliseconds: 60));
+
+/// Runs the real server function logic (functions/lib/conflict.js) on documents.
+Map<String, dynamic> serverJudges(Map<String, dynamic> before, Map<String, dynamic> after) {
+  String enc(Map<String, dynamic> m) => jsonEncode(m, toEncodable: (o) => o is Timestamp ? o.toDate().toIso8601String() : o.toString());
+  final script = '''
+const c = require("./functions/lib/conflict.js");
+const before = JSON.parse(process.argv[1]); const after = JSON.parse(process.argv[2]);
+console.log(JSON.stringify({conflict: c.isConflict(before, after)}));
+''';
+  final r = Process.runSync('node', ['-e', script, enc(before), enc(after)]);
+  expect(r.exitCode, 0, reason: '${r.stderr}');
+  return jsonDecode((r.stdout as String).trim()) as Map<String, dynamic>;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late FakeFirebaseFirestore db;
+  late NotesProvider p;
+  late bool online;
+
+  CollectionReference<Map<String, dynamic>> notes() =>
+      db.collection('users').doc('u1').collection('notes');
+
+  Future<NotesProvider> start(FakeFirebaseFirestore firestore) async {
+    final provider = NotesProvider(
+      firestore: firestore,
+      deleteRemoteFile: (_) async {},
+      network: NetworkMonitor(probe: () async => online),
+    );
+    await provider.loadNotes(userId: 'u1');
+    await pump();
+    return provider;
+  }
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({'notifications': false});
+    online = true;
+    db = FakeFirebaseFirestore();
+    p = await start(db);
+  });
+
+  group('revision fields on writes', () {
+    test('an editor that saves twice sends bases 0 then 1, never its own revision', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      // the editor keeps the revision it opened with (0) in every save
+      await p.updateNote(_note('a', content: 'one'));
+      await pump();
+      var data = (await notes().doc('a').get()).data()!;
+      expect(data['baseRevision'], 0);
+      expect(data['revision'], 1);
+      await p.updateNote(_note('a', content: 'two'));
+      await pump();
+      data = (await notes().doc('a').get()).data()!;
+      expect(data['baseRevision'], 1);
+      expect(data['revision'], 2);
+    });
+
+    test('the device is recorded on every revision', () async {
+      await p.addNote(_note('a'));
+      await p.updateNote(_note('a', content: 'x'));
+      await pump();
+      final data = (await notes().doc('a').get()).data()!;
+      expect(data.containsKey('lastDeviceId'), isTrue);
+      expect(data['lastDeviceName'], isNotEmpty);
+    });
+
+    test('a change that is not an edit (favourite) sends no revision', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      await p.updateNote(_note('a').copyWith(isFavorite: true));
+      await pump();
+      final data = (await notes().doc('a').get()).data()!;
+      expect(data.containsKey('baseRevision'), isFalse);
+      expect(data['revision'], 0);
+    });
+
+    test('trash and restore are revisions too, based on what the list showed', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      await p.deleteNote('a');
+      await pump();
+      var data = (await notes().doc('a').get()).data()!;
+      expect(data['revision'], 1);
+      expect(data['baseRevision'], 0);
+      await p.restoreFromTrash('a');
+      await pump();
+      data = (await notes().doc('a').get()).data()!;
+      expect(data['revision'], 2);
+      expect(data['baseRevision'], 1);
+    });
+  });
+
+  group('the server logic judges what the app really writes', () {
+    test('one device saving in a row is never a conflict', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      final states = <Map<String, dynamic>>[(await notes().doc('a').get()).data()!];
+      for (final text in ['one', 'two', 'three']) {
+        await p.updateNote(_note('a', content: text));
+        await pump();
+        states.add((await notes().doc('a').get()).data()!);
+      }
+      for (var i = 1; i < states.length; i++) {
+        expect(serverJudges(states[i - 1], states[i])['conflict'], isFalse, reason: 'save $i');
+      }
+    });
+
+    test('Android and iPhone both editing from revision 0 conflict', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      final start = (await notes().doc('a').get()).data()!;
+      // Android saves (this provider), reaching the server first.
+      await p.updateNote(_note('a', content: 'android'));
+      await pump();
+      final afterAndroid = (await notes().doc('a').get()).data()!;
+      expect(serverJudges(start, afterAndroid)['conflict'], isFalse);
+
+      // The iPhone, offline, had opened the note at revision 0 as well.
+      final db2 = FakeFirebaseFirestore();
+      await db2.collection('users').doc('u1').collection('notes').doc('a').set(start);
+      final phone = await start0(db2);
+      await phone.updateNote(_note('a', content: 'iphone'));
+      await pump();
+      final iphoneWrite = (await db2.collection('users').doc('u1').collection('notes').doc('a').get()).data()!;
+      // Its write reaches the server where the note is already at revision 1.
+      final merged = {...afterAndroid, ...iphoneWrite, 'revision': (afterAndroid['revision'] as int) + 1};
+      expect(iphoneWrite['baseRevision'], 0);
+      expect(serverJudges(afterAndroid, merged)['conflict'], isTrue);
+    });
+
+    test('deleting a note that another device edited conflicts', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      final start = (await notes().doc('a').get()).data()!;
+      await p.updateNote(_note('a', content: 'edited elsewhere'));
+      await pump();
+      final edited = (await notes().doc('a').get()).data()!;
+      final db2 = FakeFirebaseFirestore();
+      await db2.collection('users').doc('u1').collection('notes').doc('a').set(start);
+      final phone = await start0(db2);
+      await phone.deleteNote('a');
+      await pump();
+      final trash = (await db2.collection('users').doc('u1').collection('notes').doc('a').get()).data()!;
+      final arriving = {...edited, ...trash, 'revision': (edited['revision'] as int) + 1};
+      expect(serverJudges(edited, arriving)['conflict'], isTrue);
+    });
+  });
+
+  group('sync status', () {
+    test('a note the cloud confirmed is synced', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      expect(p.syncStatusOf('a'), SyncStatus.synced);
+      expect(p.syncSummary.overall, SyncStatus.synced);
+      expect(p.syncSummary.lastSyncedAt, isNotNull);
+    });
+
+    test('retry puts a note that was removed elsewhere back, with the changes', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      await notes().doc('a').delete(); // removed from another device
+      await pump();
+      await p.updateNote(_note('a', content: 'my edit')); // not-found
+      await pump();
+      expect(p.syncStatusOf('a'), SyncStatus.failed);
+      expect(p.syncErrorOf('a'), 'not-found');
+      expect(p.syncSummary.failed, 1);
+      expect(p.syncSummary.overall, SyncStatus.failed);
+
+      // the refused text is kept on the phone, and the failure survives a restart
+      final prefs = await SharedPreferences.getInstance();
+      final saved = jsonDecode(prefs.getString('sync_failed_u1')!) as Map;
+      expect((saved['a'] as Map)['note']['content'], 'my edit');
+      final restarted = await start(db);
+      expect(restarted.syncStatusOf('a'), SyncStatus.failed);
+
+      await p.retryFailed();
+      await pump();
+      expect(p.syncStatusOf('a'), SyncStatus.synced);
+      expect((await notes().doc('a').get()).data()!['content'], 'my edit');
+    });
+
+    test('offline with unconfirmed changes shows waiting, never synced', () {
+      // derived by the same function the provider uses
+      expect(
+        deriveSyncStatus(const SyncFacts(hasUnconfirmedChanges: true, isOnline: false)),
+        SyncStatus.waitingForNetwork,
+      );
+    });
+
+    test('signing out clears everything about the account', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      await p.clearOnSignOut();
+      expect(p.syncSummary.total, 0);
+      expect(p.syncSummary.lastSyncedAt, isNull);
+      await p.loadNotes(userId: 'u2');
+      await pump();
+      expect(p.syncStatusOf('a'), SyncStatus.synced);
+      expect(p.notesNeedingAttention, isEmpty);
+    });
+
+    test('syncNow checks the network and finishes', () async {
+      await p.addNote(_note('a'));
+      await p.syncNow();
+      expect(p.syncSummary.isSyncing, isFalse);
+    });
+
+    test('large notes are saved', () async {
+      await p.addNote(_note('big', content: 'x' * 500000));
+      await pump();
+      expect((await notes().doc('big').get()).data()!['content'].toString().length, 500000);
+    });
+  });
+
+  group('conflicts', () {
+    /// What the server function writes when it finds a conflict.
+    Future<void> serverFindsConflict({int baseRevision = 0}) async {
+      await notes().doc('a').update({'hasConflict': true, 'revision': 2, 'content': 'android text'});
+      await notes().doc('a').collection('conflicts').doc('c1').set({
+        'status': 'open',
+        'baseRevision': baseRevision,
+        'detectedAt': Timestamp.now(),
+        'local': {'title': 'T', 'content': 'iphone text', 'deviceId': 'I', 'deviceName': 'iOS', 'revision': 2},
+        'remote': {'title': 'T', 'content': 'android text', 'deviceId': 'A', 'deviceName': 'Android', 'revision': 1},
+      });
+      await pump();
+    }
+
+    test('a flagged note is a conflict and is announced once', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      await serverFindsConflict();
+      expect(p.syncStatusOf('a'), SyncStatus.conflict);
+      expect(p.syncSummary.conflicts, 1);
+      expect(p.notesNeedingAttention.single.id, 'a');
+      expect(p.takeNewConflicts().map((n) => n.id), ['a']);
+      expect(p.takeNewConflicts(), isEmpty); // review later: not announced again
+    });
+
+    test('both versions can be read', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      await serverFindsConflict();
+      final list = await p.watchOpenConflicts('a').first;
+      expect(list.single.local.content, 'iphone text');
+      expect(list.single.remote.content, 'android text');
+      expect(list.single.local.deviceName, 'iOS');
+    });
+
+    Future<NoteConflict> openConflict() async {
+      await p.addNote(_note('a'));
+      await pump();
+      await serverFindsConflict();
+      return (await p.watchOpenConflicts('a').first).single;
+    }
+
+    test('keep incoming: the late edit becomes the note, a new revision', () async {
+      final c = await openConflict();
+      await p.resolveConflict(current: p.notes.single, conflict: c, resolution: ConflictResolution.keepIncoming);
+      await pump();
+      final data = (await notes().doc('a').get()).data()!;
+      expect(data['content'], 'iphone text');
+      expect(data['revision'], 3);
+      expect(data['baseRevision'], 2);
+      expect(data.containsKey('hasConflict'), isFalse);
+      final rec = (await notes().doc('a').collection('conflicts').doc('c1').get()).data()!;
+      expect(rec['status'], 'resolved');
+      expect(rec['resolution'], 'keepIncoming');
+      expect(rec['resolvedRevision'], 3);
+      expect(p.syncStatusOf('a'), SyncStatus.synced);
+    });
+
+    test('keep current: the other version stays, a new revision is created', () async {
+      final c = await openConflict();
+      await p.resolveConflict(current: p.notes.single, conflict: c, resolution: ConflictResolution.keepCurrent);
+      await pump();
+      final data = (await notes().doc('a').get()).data()!;
+      expect(data['content'], 'android text');
+      expect(data['revision'], 3);
+      expect(data.containsKey('hasConflict'), isFalse);
+    });
+
+    test('merge: the approved text becomes the note', () async {
+      final c = await openConflict();
+      await p.resolveConflict(
+        current: p.notes.single,
+        conflict: c,
+        resolution: ConflictResolution.merged,
+        mergedTitle: 'Merged',
+        mergedContent: 'android text\n\niphone text',
+      );
+      await pump();
+      final data = (await notes().doc('a').get()).data()!;
+      expect(data['title'], 'Merged');
+      expect(data['content'], 'android text\n\niphone text');
+    });
+
+    test('both versions are kept in Version History, whichever is chosen', () async {
+      final c = await openConflict();
+      await p.resolveConflict(current: p.notes.single, conflict: c, resolution: ConflictResolution.keepCurrent);
+      await pump();
+      final versions = await notes().doc('a').collection('versions').get();
+      final texts = versions.docs.map((d) => d.data()['content']).toSet();
+      expect(texts, containsAll(['iphone text', 'android text']));
+      expect(versions.docs.every((d) => d.data()['reason'] == VersionReason.conflict), isTrue);
+      final devices = versions.docs.map((d) => d.data()['deviceName']).toSet();
+      expect(devices, containsAll(['iOS', 'Android']));
+    });
+
+    test('existing version history survives a resolution', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      await p.captureVersion(_note('a', content: 'earlier'), reason: VersionReason.manual);
+      await pump();
+      await serverFindsConflict();
+      final c = (await p.watchOpenConflicts('a').first).single;
+      await p.resolveConflict(current: p.notes.single, conflict: c, resolution: ConflictResolution.keepIncoming);
+      await pump();
+      final versions = await notes().doc('a').collection('versions').get();
+      expect(versions.docs.map((d) => d.data()['content']), contains('earlier'));
+    });
+
+    test('with more conflicts open the flag stays', () async {
+      final c = await openConflict();
+      await p.resolveConflict(current: p.notes.single, conflict: c, resolution: ConflictResolution.keepIncoming, othersOpen: 1);
+      await pump();
+      expect((await notes().doc('a').get()).data()!['hasConflict'], isTrue);
+    });
+
+    test('a conflict where one side deleted: keeping the deletion moves it to Trash', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      await notes().doc('a').update({'hasConflict': true, 'revision': 2});
+      await notes().doc('a').collection('conflicts').doc('c1').set({
+        'status': 'open',
+        'baseRevision': 0,
+        'local': {'title': 'T', 'content': 'c', 'deletedAt': Timestamp.now(), 'deviceId': 'I'},
+        'remote': {'title': 'T', 'content': 'edited', 'deviceId': 'A'},
+      });
+      await pump();
+      final c = (await p.watchOpenConflicts('a').first).single;
+      expect(c.local.isDeleted, isTrue);
+      await p.resolveConflict(current: p.notes.single, conflict: c, resolution: ConflictResolution.keepIncoming);
+      await pump();
+      expect((await notes().doc('a').get()).data()!['deletedAt'], isNotNull);
+      // and the edited text is still in Version History
+      final versions = await notes().doc('a').collection('versions').get();
+      expect(versions.docs.map((d) => d.data()['content']), contains('edited'));
+    });
+
+    test('keeping the edit of a delete-vs-edit conflict restores the note', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      await notes().doc('a').update({'hasConflict': true, 'revision': 2});
+      await notes().doc('a').collection('conflicts').doc('c1').set({
+        'status': 'open',
+        'baseRevision': 0,
+        'local': {'title': 'T', 'content': 'c', 'deletedAt': Timestamp.now(), 'deviceId': 'I'},
+        'remote': {'title': 'T', 'content': 'edited', 'deviceId': 'A'},
+      });
+      await pump();
+      final c = (await p.watchOpenConflicts('a').first).single;
+      await p.resolveConflict(current: p.notes.single, conflict: c, resolution: ConflictResolution.keepCurrent);
+      await pump();
+      expect((await notes().doc('a').get()).data()!.containsKey('deletedAt'), isFalse);
+      expect(p.notes.single.content, 'edited');
+    });
+
+    test('notes in other accounts are not visible', () async {
+      await p.addNote(_note('a'));
+      await pump();
+      await serverFindsConflict();
+      await p.clearOnSignOut();
+      await p.loadNotes(userId: 'u2');
+      await pump();
+      expect(await p.watchOpenConflicts('a').first, isEmpty);
+    });
+  });
+}
+
+Future<NotesProvider> start0(FakeFirebaseFirestore firestore) async {
+  final provider = NotesProvider(
+    firestore: firestore,
+    deleteRemoteFile: (_) async {},
+    network: NetworkMonitor(probe: () async => true),
+  );
+  await provider.loadNotes(userId: 'u1');
+  await Future<void>.delayed(const Duration(milliseconds: 60));
+  return provider;
+}

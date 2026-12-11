@@ -1,8 +1,10 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.revenueCatWebhook = exports.deleteAccount = exports.getUsageStatus = exports.runAIAction = void 0;
+exports.onNoteWritten = exports.revenueCatWebhook = exports.deleteAccount = exports.getUsageStatus = exports.runAIAction = void 0;
 const admin = require("firebase-admin");
 const https_1 = require("firebase-functions/v2/https");
+const firestore_1 = require("firebase-functions/v2/firestore");
+const conflict_1 = require("./conflict");
 const params_1 = require("firebase-functions/params");
 const generative_ai_1 = require("@google/generative-ai");
 const subscription_1 = require("./subscription");
@@ -179,5 +181,52 @@ exports.revenueCatWebhook = (0, https_1.onRequest)({ secrets: [revenueCatWebhook
         console.error("Failed to process RevenueCat webhook", e);
         res.status(500).send("Internal error");
     }
+});
+/** Turns the markers in a plan into real Firestore values. */
+function toFirestoreValues(fields) {
+    const out = {};
+    for (const [key, value] of Object.entries(fields)) {
+        out[key] = value === conflict_1.DELETE_FIELD ?
+            admin.firestore.FieldValue.delete() : value;
+    }
+    return out;
+}
+/**
+ * Catches edits made on two devices from the same revision.
+ *
+ * Neither edit is lost: the earlier one stays as the note, the later one is
+ * kept in users/{uid}/notes/{noteId}/conflicts until the person chooses. Note
+ * text is never written to the logs.
+ */
+exports.onNoteWritten = (0, firestore_1.onDocumentWritten)("users/{uid}/notes/{noteId}", async (event) => {
+    const before = event.data?.before.data();
+    const after = event.data?.after.data();
+    if (!before || !after || !(0, conflict_1.isConflict)(before, after))
+        return;
+    const db = admin.firestore();
+    const noteRef = event.data.after.ref;
+    await db.runTransaction(async (tx) => {
+        const [currentSnap, openSnap] = await Promise.all([
+            tx.get(noteRef),
+            tx.get(noteRef.collection("conflicts").where("status", "==", "open")),
+        ]);
+        const plan = (0, conflict_1.planConflict)(before, after, currentSnap.exists ? currentSnap.data() : undefined, openSnap.docs.map((d) => ({ id: d.id, data: d.data() })), event.id);
+        if (plan.conflict) {
+            const ref = noteRef.collection("conflicts").doc(plan.conflict.id);
+            if (plan.conflict.isNew) {
+                tx.create(ref, {
+                    ...plan.conflict.data,
+                    detectedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
+            }
+            else {
+                tx.update(ref, plan.conflict.data);
+            }
+        }
+        if (plan.note)
+            tx.update(noteRef, toFirestoreValues(plan.note));
+    });
+    console.log(`Conflict recorded for a note of user ${event.params.uid}: ` +
+        `base ${after.baseRevision}, was ${before.revision}`);
 });
 //# sourceMappingURL=index.js.map

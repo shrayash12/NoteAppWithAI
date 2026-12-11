@@ -97,6 +97,10 @@ class Note {
 
   bool get isDeleted => deletedAt != null;
 
+  /// Set by the server when two devices changed this note at the same time and
+  /// the person still has to choose. Only the server sets it.
+  final bool hasConflict;
+
   Note({
     required this.id,
     required this.title,
@@ -119,6 +123,7 @@ class Note {
     this.reminderDateTime,
     this.deletedAt,
     this.revision = 0,
+    this.hasConflict = false,
   });
 
   Color get noteColor {
@@ -154,6 +159,7 @@ class Note {
     DateTime? deletedAt,
     bool clearDeleted = false,
     int? revision,
+    bool? hasConflict,
   }) {
     return Note(
       id: id ?? this.id,
@@ -177,6 +183,7 @@ class Note {
       reminderDateTime: clearReminder ? null : (reminderDateTime ?? this.reminderDateTime),
       deletedAt: clearDeleted ? null : (deletedAt ?? this.deletedAt),
       revision: revision ?? this.revision,
+      hasConflict: hasConflict ?? this.hasConflict,
     );
   }
 
@@ -299,6 +306,7 @@ class Note {
       reminderDateTime: (data['reminderDateTime'] as Timestamp?)?.toDate(),
       deletedAt: (data['deletedAt'] as Timestamp?)?.toDate(),
       revision: data['revision'] ?? 0,
+      hasConflict: data['hasConflict'] == true,
     );
   }
 }

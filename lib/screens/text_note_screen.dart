@@ -7,6 +7,9 @@ import '../utils/edit_history.dart';
 import '../utils/version_recorder.dart';
 import '../models/note_version.dart';
 import 'version_history_screen.dart';
+import 'conflict_screen.dart';
+import '../widgets/sync_status_chip.dart';
+import '../models/sync_status.dart';
 import '../providers/notes_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/animated_notification.dart';
@@ -482,6 +485,9 @@ class _TextNoteModalState extends State<TextNoteModal> {
               ),
             ),
 
+            // Where this note is on its way to the cloud
+            _SyncRow(noteId: () => _autosave.saved?.id ?? widget.note?.id),
+
             // Note content area
             Flexible(
               child: SingleChildScrollView(
@@ -893,6 +899,36 @@ class TextNoteScreen extends StatelessWidget {
     return const Scaffold(
       body: Center(
         child: CircularProgressIndicator(),
+      ),
+    );
+  }
+}
+
+/// Shows the sync status of the note being edited. Hidden until the note has
+/// been saved, because before that there is nothing to sync.
+class _SyncRow extends StatelessWidget {
+  final String? Function() noteId;
+  const _SyncRow({required this.noteId});
+
+  @override
+  Widget build(BuildContext context) {
+    context.watch<NotesProvider>(); // so the row appears once the note is saved
+    final id = noteId();
+    if (id == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 0, 20, 0),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: SyncStatusChip(
+          noteId: id,
+          onTap: () {
+            final status = context.read<NotesProvider>().syncStatusOf(id);
+            if (status == SyncStatus.conflict) {
+              Navigator.of(context).push(MaterialPageRoute(
+                  builder: (_) => ConflictScreen(noteId: id)));
+            }
+          },
+        ),
       ),
     );
   }

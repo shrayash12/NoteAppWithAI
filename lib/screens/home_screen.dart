@@ -25,6 +25,7 @@ import '../utils/share_helper.dart';
 import '../widgets/lock_bottom_sheet.dart';
 import '../widgets/drawing_preview_dialog.dart';
 import '../l10n/app_localizations.dart';
+import '../widgets/sync_status_chip.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -1069,6 +1070,10 @@ class _NoteCard extends StatelessWidget {
                         Icon(Icons.lock, size: 14, color: cardTextSecondary),
                       if (note.reminderDateTime != null)
                         Icon(Icons.notifications_active, size: 14, color: Colors.orange.shade400),
+                      Padding(
+                        padding: const EdgeInsets.only(left: 4),
+                        child: SyncBadge(noteId: note.id),
+                      ),
                     ],
                   ),
                 ],
@@ -1673,6 +1678,10 @@ class _GridNoteCard extends StatelessWidget {
                           size: 14,
                           color: Colors.orange.shade400,
                         ),
+                      Padding(
+                        padding: const EdgeInsets.only(left: 4),
+                        child: SyncBadge(noteId: note.id),
+                      ),
                     ],
                   ),
                   // Date

@@ -23,6 +23,8 @@ import '../services/shortcut_service.dart';
 import '../services/widget_link_router.dart';
 import '../services/widget_service.dart';
 import '../utils/note_opener.dart';
+import '../l10n/app_localizations.dart';
+import '../widgets/animated_notification.dart';
 
 class MainScreen extends StatefulWidget {
   const MainScreen({super.key});
@@ -96,7 +98,24 @@ class _MainScreenState extends State<MainScreen>
       if (!mounted) return;
       ShortcutService.instance.router.attach(_handleShortcut);
       WidgetService.instance.linkRouter.attach(_handleWidgetAction);
+      _notes = context.read<NotesProvider>()..addListener(_announceConflicts);
+      _announceConflicts();
     });
+  }
+
+  NotesProvider? _notes;
+
+  /// Tells the person once when a note has a conflict. A conflict that is left
+  /// for later is not announced again.
+  void _announceConflicts() {
+    if (!mounted) return;
+    final fresh = _notes?.takeNewConflicts() ?? const [];
+    if (fresh.isEmpty) return;
+    AnimatedNotification.show(
+      context,
+      type: NotificationType.error,
+      customMessage: AppLocalizations.of(context).conflictFound,
+    );
   }
 
   void _handleWidgetAction(WidgetAction action) {
@@ -154,6 +173,7 @@ class _MainScreenState extends State<MainScreen>
 
   @override
   void dispose() {
+    _notes?.removeListener(_announceConflicts);
     ShortcutService.instance.router.detach(_handleShortcut);
     WidgetService.instance.linkRouter.detach(_handleWidgetAction);
     _controller.dispose();
