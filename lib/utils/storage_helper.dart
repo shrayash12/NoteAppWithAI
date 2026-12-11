@@ -33,6 +33,10 @@ class StorageHelper {
     }
   }
 
+  /// Downloads a file by its link.
+  static Future<Uint8List?> downloadFromFirebase(String url) =>
+      _storage.refFromURL(url).getData(100 * 1024 * 1024);
+
   /// Check if path is a URL (Firebase Storage) or local file
   static bool isUrl(String? path) {
     return path != null &&

@@ -4,6 +4,8 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_storage/firebase_storage.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'firebase_options.dart';
 import 'l10n/app_localizations.dart';
@@ -19,6 +21,7 @@ import 'services/subscription_service.dart';
 import 'theme/app_theme.dart';
 import 'utils/note_opener.dart';
 import 'utils/notification_service.dart';
+import 'utils/local_files.dart';
 import 'widgets/shimmer_widgets.dart';
 
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
@@ -29,6 +32,18 @@ void main() async {
   await Firebase.initializeApp(
     options: DefaultFirebaseOptions.currentPlatform,
   );
+
+  // Offline first: keep every note on the phone, however many there are, and
+  // give up on a file transfer quickly so it is retried later.
+  FirebaseFirestore.instance.settings = const Settings(
+    persistenceEnabled: true,
+    cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
+  );
+  FirebaseStorage.instance
+    ..setMaxUploadRetryTime(const Duration(seconds: 30))
+    ..setMaxDownloadRetryTime(const Duration(seconds: 30))
+    ..setMaxOperationRetryTime(const Duration(seconds: 30));
+  await LocalFiles.init();
 
   await GoogleSignIn.instance.initialize(
     serverClientId:

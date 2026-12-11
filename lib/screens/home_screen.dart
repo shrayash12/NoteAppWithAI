@@ -19,6 +19,7 @@ import '../widgets/shimmer_widgets.dart';
 import '../widgets/document_note_modal.dart';
 import 'checklist_screen.dart';
 import '../utils/storage_helper.dart';
+import '../utils/local_files.dart';
 import '../utils/image_helper.dart';
 import '../utils/share_helper.dart';
 import '../widgets/lock_bottom_sheet.dart';
@@ -107,8 +108,8 @@ class _HomeScreenState extends State<HomeScreen> {
       if (note.voicePath != null) {
         try {
           await _audioPlayer.stop();
-          String playPath = note.voicePath!;
-          if (StorageHelper.isUrl(note.voicePath)) {
+          String playPath = LocalFiles.resolve(note.voicePath!);
+          if (StorageHelper.isUrl(playPath)) {
             setState(() => _loadingNoteId = note.id);
             // Download to temp file first — Android MediaPlayer struggles with Firebase URLs directly
             final dir = await getTemporaryDirectory();

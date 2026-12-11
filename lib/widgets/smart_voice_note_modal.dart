@@ -9,8 +9,6 @@ import '../models/note.dart';
 import '../providers/notes_provider.dart';
 import '../services/voice_classifier_service.dart';
 import '../theme/app_theme.dart';
-import '../utils/storage_helper.dart';
-import '../utils/file_helper.dart' as file_helper;
 import 'typewriter_text.dart';
 
 void showSmartVoiceNoteModal(BuildContext context) {
@@ -59,6 +57,7 @@ class _SmartVoiceNoteModalState extends State<SmartVoiceNoteModal>
   String _transcript = '';
   int _duration = 0;
   Timer? _timer;
+  late final AppLifecycleListener _lifecycle;
   String? _errorMessage;
   String _selectedLanguageCode = 'en';
 
@@ -71,7 +70,16 @@ class _SmartVoiceNoteModalState extends State<SmartVoiceNoteModal>
       .firstWhere((l) => l['code'] == _selectedLanguageCode)['locale']!;
 
   @override
+  void initState() {
+    super.initState();
+    // Leaving the app stops and saves, so the recording isn't lost. onHide,
+    // not onInactive: pulling down notifications must not end it.
+    _lifecycle = AppLifecycleListener(onHide: _stopAndSave);
+  }
+
+  @override
   void dispose() {
+    _lifecycle.dispose();
     _timer?.cancel();
     _recorder.dispose();
     _speech.stop();
@@ -146,6 +154,7 @@ class _SmartVoiceNoteModalState extends State<SmartVoiceNoteModal>
   }
 
   Future<void> _stopAndSave() async {
+    if (_state != _RecState.recording) return; // already stopping
     _timer?.cancel();
     setState(() => _state = _RecState.processing);
 
@@ -160,21 +169,6 @@ class _SmartVoiceNoteModalState extends State<SmartVoiceNoteModal>
 
       final classification = const VoiceClassifierService().classify(_transcript);
 
-      if (!mounted) return;
-      final isGuestMode = context.read<NotesProvider>().isGuestMode;
-      String? uploadedVoicePath;
-      if (!isGuestMode) {
-        try {
-          final bytes = await file_helper.getFileBytes(path);
-          if (bytes != null) {
-            final fileName = 'voice_notes/${const Uuid().v4()}.m4a';
-            uploadedVoicePath = await StorageHelper.uploadToFirebase(bytes, fileName, 'audio/mp4');
-          }
-        } catch (e) {
-          debugPrint('SmartVoiceNote upload error: $e');
-        }
-      }
-
       final now = DateTime.now();
       final note = Note(
         id: const Uuid().v4(),
@@ -183,7 +177,8 @@ class _SmartVoiceNoteModalState extends State<SmartVoiceNoteModal>
         type: NoteType.voice,
         createdAt: now,
         updatedAt: now,
-        voicePath: uploadedVoicePath ?? path,
+        // Saved on the phone; uploaded later when there is internet.
+        voicePath: path,
         folderId: classification.category.folderId,
         ocrText: _transcript.isNotEmpty ? _transcript : null,
         tags: classification.tags,

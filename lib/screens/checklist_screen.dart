@@ -3,6 +3,8 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 import '../models/note.dart';
+import '../utils/note_autosaver.dart';
+import '../l10n/app_localizations.dart';
 import '../providers/notes_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/animated_notification.dart';
@@ -22,7 +24,9 @@ class _ChecklistModalState extends State<ChecklistModal> {
   late List<ChecklistItem> _items;
   bool _isFavorite = false;
   bool _isLocked = false;
-  bool _isEditing = false;
+  late final NoteAutosaver _autosave;
+  late final AppLifecycleListener _lifecycle;
+  final String _newId = const Uuid().v4();
   String? _selectedFolderId;
   DateTime? _reminderDateTime;
 
@@ -34,7 +38,15 @@ class _ChecklistModalState extends State<ChecklistModal> {
   @override
   void initState() {
     super.initState();
-    _isEditing = widget.note != null;
+    final notes = context.read<NotesProvider>();
+    _autosave = NoteAutosaver(
+      initial: widget.note,
+      draft: _draft,
+      create: notes.addNote,
+      update: notes.updateNote,
+      delete: notes.deleteNote,
+    );
+    _lifecycle = AppLifecycleListener(onInactive: _autosave.flush);
     _titleController = TextEditingController(text: widget.note?.title ?? '');
     _newItemController = TextEditingController();
     _items = widget.note?.checklistItems != null
@@ -47,10 +59,21 @@ class _ChecklistModalState extends State<ChecklistModal> {
       _selectedFolderId = widget.note!.folderId;
       _reminderDateTime = widget.note!.reminderDateTime;
     }
+    _titleController.addListener(_autosave.schedule);
+  }
+
+  // Every setState here is a possible edit; the autosaver ignores the ones
+  // that didn't change the note.
+  @override
+  void setState(VoidCallback fn) {
+    super.setState(fn);
+    _autosave.schedule();
   }
 
   @override
   void dispose() {
+    _autosave.dispose();
+    _lifecycle.dispose();
     _titleController.dispose();
     _newItemController.dispose();
     super.dispose();
@@ -105,50 +128,48 @@ class _ChecklistModalState extends State<ChecklistModal> {
     });
   }
 
-  void _saveChecklist() {
-    if (_titleController.text.isEmpty && _items.isEmpty) {
-      Navigator.pop(context);
-      return;
-    }
-
-    final notesProvider = context.read<NotesProvider>();
+  /// The checklist as shown now, or null while a new one is still empty.
+  Note? _draft(Note? saved) {
+    final title = _titleController.text;
+    if (widget.note == null && title.isEmpty && _items.isEmpty) return null;
     final now = DateTime.now();
+    final base = saved ??
+        Note(
+          id: _newId,
+          title: '',
+          type: NoteType.checklist,
+          createdAt: now,
+          updatedAt: now,
+        );
+    return base.copyWith(
+      title: title.isEmpty ? 'Untitled Checklist' : title,
+      content: '${_items.where((i) => i.isChecked).length}/${_items.length} completed',
+      updatedAt: now,
+      isFavorite: _isFavorite,
+      isLocked: _isLocked,
+      checklistItems: List.of(_items),
+      folderId: _selectedFolderId,
+      clearFolder: _selectedFolderId == null,
+      reminderDateTime: _reminderDateTime,
+      clearReminder: _reminderDateTime == null,
+    );
+  }
 
-    if (_isEditing && widget.note != null) {
-      final updatedNote = widget.note!.copyWith(
-        title: _titleController.text.isEmpty ? 'Untitled Checklist' : _titleController.text,
-        content: '${_items.where((i) => i.isChecked).length}/${_items.length} completed',
-        updatedAt: now,
-        isFavorite: _isFavorite,
-        isLocked: _isLocked,
-        checklistItems: _items,
-        folderId: _selectedFolderId,
-        reminderDateTime: _reminderDateTime,
-        clearReminder: _reminderDateTime == null,
-      );
-      notesProvider.updateNote(updatedNote);
-
-      Navigator.pop(context);
-      AnimatedNotification.show(context, type: NotificationType.updated);
-    } else {
-      final newNote = Note(
-        id: const Uuid().v4(),
-        title: _titleController.text.isEmpty ? 'Untitled Checklist' : _titleController.text,
-        content: '${_items.where((i) => i.isChecked).length}/${_items.length} completed',
-        type: NoteType.checklist,
-        createdAt: now,
-        updatedAt: now,
-        isFavorite: _isFavorite,
-        isLocked: _isLocked,
-        checklistItems: _items,
-        folderId: _selectedFolderId,
-        reminderDateTime: _reminderDateTime,
-      );
-      notesProvider.addNote(newNote);
-
-      Navigator.pop(context);
-      AnimatedNotification.show(context, type: NotificationType.created);
+  /// Runs as the editor closes, however it was closed.
+  void _finish() {
+    // An item typed but not yet added still counts.
+    final text = _newItemController.text.trim();
+    if (text.isNotEmpty) {
+      _items.add(ChecklistItem(id: const Uuid().v4(), text: text, isChecked: false));
     }
+    _autosave.flush();
+    if (!_autosave.hasChanged) return;
+    AnimatedNotification.show(
+      context,
+      type: _autosave.createdNote
+          ? NotificationType.created
+          : NotificationType.updated,
+    );
   }
 
   @override
@@ -156,7 +177,11 @@ class _ChecklistModalState extends State<ChecklistModal> {
     final completedCount = _items.where((i) => i.isChecked).length;
     final progress = _items.isEmpty ? 0.0 : completedCount / _items.length;
 
-    return Dialog(
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _finish();
+      },
+      child: Dialog(
       backgroundColor: Colors.transparent,
       insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 40),
       child: Container(
@@ -456,55 +481,36 @@ class _ChecklistModalState extends State<ChecklistModal> {
               ),
             ),
 
-            // Bottom buttons
+            // Changes are saved as you make them, so there is nothing to confirm.
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: () => Navigator.pop(context),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: AppTheme.getTextSecondaryColor(context),
-                        side: BorderSide(color: AppTheme.getDividerColor(context)),
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      child: const Text('Cancel'),
+              child: Container(
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    colors: [Color(0xFFFBBF24), Color(0xFFF59E0B)],
+                  ),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: ElevatedButton.icon(
+                  onPressed: () => Navigator.pop(context),
+                  icon: const Icon(Icons.check, size: 18),
+                  label: Text(AppLocalizations.of(context).done),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.transparent,
+                    foregroundColor: Colors.white,
+                    shadowColor: Colors.transparent,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
                     ),
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Container(
-                      decoration: BoxDecoration(
-                        gradient: const LinearGradient(
-                          colors: [Color(0xFFFBBF24), Color(0xFFF59E0B)],
-                        ),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: ElevatedButton.icon(
-                        onPressed: _saveChecklist,
-                        icon: const Icon(Icons.check, size: 18),
-                        label: const Text('Save'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.transparent,
-                          foregroundColor: Colors.white,
-                          shadowColor: Colors.transparent,
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
           ],
         ),
+      ),
       ),
     );
   }

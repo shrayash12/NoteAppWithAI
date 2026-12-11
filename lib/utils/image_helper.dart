@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'storage_helper.dart';
+import 'local_files.dart';
 import 'file_helper.dart' as file_helper;
 
 /// Helper for building image widgets that work with both URLs and local file paths
@@ -27,6 +28,7 @@ class ImageHelper {
     if (imagePath == null) {
       return defaultPlaceholder;
     }
+    imagePath = LocalFiles.resolve(imagePath);
 
     // If it's a URL (Firebase Storage), use Image.network
     if (StorageHelper.isUrl(imagePath)) {
@@ -67,6 +69,7 @@ class ImageHelper {
   /// Check if an image exists (either as URL or local file)
   static bool imageExists(String? imagePath) {
     if (imagePath == null) return false;
+    imagePath = LocalFiles.resolve(imagePath);
 
     // URLs are assumed to exist (network check would be async)
     if (StorageHelper.isUrl(imagePath)) return true;

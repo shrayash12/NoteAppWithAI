@@ -31,6 +31,11 @@ Future<String> writeFileBytes(String path, Uint8List bytes) async {
   return path;
 }
 
+/// Move a file to a new name
+Future<void> renameFile(String from, String to) async {
+  await File(from).rename(to);
+}
+
 /// Copy a file from source to destination
 Future<void> copyFile(String sourcePath, String destPath) async {
   final file = File(sourcePath);

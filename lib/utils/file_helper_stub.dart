@@ -19,6 +19,10 @@ Future<Uint8List?> getFileBytes(String path) async => null;
 /// On web, this is a no-op and returns the path unchanged
 Future<String> writeFileBytes(String path, Uint8List bytes) async => path;
 
+/// Move a file to a new name
+/// On web, this is a no-op
+Future<void> renameFile(String from, String to) async {}
+
 /// Copy a file from source to destination
 /// On web, this is a no-op
 Future<void> copyFile(String sourcePath, String destPath) async {}

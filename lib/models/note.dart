@@ -140,6 +140,7 @@ class Note {
     bool clearOcrText = false,
     DateTime? reminderDateTime,
     bool clearReminder = false,
+    bool clearFolder = false,
   }) {
     return Note(
       id: id ?? this.id,
@@ -148,7 +149,7 @@ class Note {
       type: type ?? this.type,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
-      folderId: folderId ?? this.folderId,
+      folderId: clearFolder ? null : (folderId ?? this.folderId),
       isPinned: isPinned ?? this.isPinned,
       isFavorite: isFavorite ?? this.isFavorite,
       isLocked: isLocked ?? this.isLocked,

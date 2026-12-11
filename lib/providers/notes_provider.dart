@@ -1,14 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../models/note.dart';
 import '../utils/notification_service.dart';
+import '../utils/local_files.dart';
+import '../utils/file_helper.dart' as file_helper;
+import '../utils/storage_helper.dart';
+import '../services/attachment_sync_service.dart';
 
 const _kGuestModeKey = 'guest_mode_enabled';
 const _kGuestNotesKey = 'guest_notes';
+const _kGuestBackupKey = 'guest_notes_backup';
 
 enum SortOrder { newest, oldest, alphabetical }
 
@@ -112,6 +118,28 @@ List<Note> reorderedByVisible(
   ];
 }
 
+/// Once a file is uploaded the note holds its cloud link. A screen opened
+/// before that still holds the phone path; keep the link so saving from that
+/// screen doesn't undo the upload.
+Note keepUploadedLinks(Note incoming, Note? current) {
+  if (current == null) return incoming;
+  String? link(String? next, String? now) =>
+      next != null &&
+              now != null &&
+              !LocalFiles.isRemote(next) &&
+              LocalFiles.isRemote(now) &&
+              LocalFiles.nameOf(next) == LocalFiles.nameOf(now)
+          ? now
+          : next;
+  return incoming.copyWith(
+    voicePath: link(incoming.voicePath, current.voicePath),
+    imagePath: link(incoming.imagePath, current.imagePath),
+    originalImagePath:
+        link(incoming.originalImagePath, current.originalImagePath),
+    pdfPath: link(incoming.pdfPath, current.pdfPath),
+  );
+}
+
 class NotesProvider extends ChangeNotifier {
   List<Note> _notes = [];
   List<String> _customOrder = []; // persisted drag-and-drop order (note IDs)
@@ -139,6 +167,7 @@ class NotesProvider extends ChangeNotifier {
   // Stream subscription for real-time updates
   StreamSubscription<QuerySnapshot>? _notesSubscription;
   Timer? _loadingTimeout;
+  AttachmentSyncService? _attachmentSync;
 
   List<Note> get notes => _notes;
   bool get isDarkMode => _isDarkMode;
@@ -187,11 +216,8 @@ class NotesProvider extends ChangeNotifier {
       }
       return;
     }
-    try {
-      await _notesCollection.doc(noteId).update({'ocrText': ocrText});
-    } catch (e) {
-      debugPrint('Error updating OCR text in Firestore: $e');
-    }
+    _send(_notesCollection.doc(noteId).update({'ocrText': ocrText}),
+        'Updating OCR text');
   }
 
   void setSearchQuery(String query) {
@@ -377,6 +403,8 @@ class NotesProvider extends ChangeNotifier {
       }
     });
 
+    _startAttachmentSync();
+
     // Set up real-time listener for Firestore
     _notesSubscription?.cancel();
     _notesSubscription = _notesCollection
@@ -390,6 +418,7 @@ class NotesProvider extends ChangeNotifier {
       }).toList();
       _applyCustomOrder(_notes); // restore drag-and-drop order
       _isLoading = false;
+      _attachmentSync?.syncNow();
       if (!_remindersRescheduled) {
         _remindersRescheduled = true;
         final now = DateTime.now();
@@ -428,6 +457,7 @@ class NotesProvider extends ChangeNotifier {
   Future<void> enableGuestMode() async {
     if (_isGuestMode) return;
     _isGuestMode = true;
+    _stopAttachmentSync();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kGuestModeKey, true);
     await loadGuestNotes();
@@ -485,45 +515,47 @@ class NotesProvider extends ChangeNotifier {
     await prefs.setString(_kGuestNotesKey, jsonEncode(_notes.map((n) => n.toJson()).toList()));
   }
 
-  /// Call this when a guest taps "Sign In" — clears the local guest flag and
-  /// cached notes. Only call this AFTER any migration has completed.
-  Future<void> clearGuestData() async {
+  /// Call this when a guest taps "Sign In". The notes stay on the phone until
+  /// [migrateGuestNotesToFirestore] has copied them into the account.
+  Future<void> leaveGuestMode() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_kGuestNotesKey);
     await prefs.setBool(_kGuestModeKey, false);
     _isGuestMode = false;
+    _notes = [];
     notifyListeners();
   }
 
-  /// Copies any locally-stored guest notes into the newly signed-in user's
-  /// Firestore collection, then clears the local guest cache. Note: this
-  /// migrates note metadata only — local voicePath/imagePath/pdfPath values
-  /// are not re-uploaded to Storage, so attachments stay device-local.
+  /// Copies notes saved as a guest into the signed-in account. Their files are
+  /// uploaded afterwards by the attachment sync.
+  ///
+  /// A backup stays on the phone until the server has every note, and comes
+  /// back as guest notes if the server refuses any of them.
   Future<void> migrateGuestNotesToFirestore(String userId) async {
     final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kGuestModeKey, false);
+    _isGuestMode = false;
     final raw = prefs.getString(_kGuestNotesKey);
     if (raw == null || raw.isEmpty) return;
     final guestNotes = (jsonDecode(raw) as List<dynamic>)
         .map((e) => Note.fromJson(e as Map<String, dynamic>))
         .toList();
-    if (guestNotes.isEmpty) {
-      await prefs.remove(_kGuestNotesKey);
-      await prefs.setBool(_kGuestModeKey, false);
-      _isGuestMode = false;
-      return;
-    }
 
-    final collection = FirebaseFirestore.instance.collection('users').doc(userId).collection('notes');
-    for (final note in guestNotes) {
-      try {
-        await collection.doc(note.id).set(note.toFirestore());
-      } catch (e) {
-        debugPrint('Error migrating guest note ${note.id}: $e');
-      }
-    }
+    final collection = FirebaseFirestore.instance
+        .collection('users')
+        .doc(userId)
+        .collection('notes');
+    final writes = [
+      for (final note in guestNotes)
+        collection.doc(note.id).set(note.toFirestore()),
+    ];
+    await prefs.setString(_kGuestBackupKey, raw);
     await prefs.remove(_kGuestNotesKey);
-    await prefs.setBool(_kGuestModeKey, false);
-    _isGuestMode = false;
+    unawaited(Future.wait(writes).then((_) async {
+      await prefs.remove(_kGuestBackupKey);
+    }).catchError((Object e) async {
+      debugPrint('Error migrating guest notes: $e');
+      await prefs.setString(_kGuestNotesKey, raw);
+    }));
   }
 
   /// Call this when the user signs out — clears all in-memory state.
@@ -531,6 +563,7 @@ class NotesProvider extends ChangeNotifier {
     _notesSubscription?.cancel();
     _notesSubscription = null;
     _loadingTimeout?.cancel();
+    _stopAttachmentSync();
     _notes = [];
     _customOrder = [];
     _userId = null;
@@ -543,6 +576,7 @@ class NotesProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _stopAttachmentSync();
     _notesSubscription?.cancel();
     _loadingTimeout?.cancel();
     super.dispose();
@@ -562,88 +596,120 @@ class NotesProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Add note to Firestore
+  // ── Saving ───────────────────────────────────────────────────────────────
+
+  /// Firestore saves to the phone straight away and syncs on its own, but its
+  /// Future only completes once the server confirms, which never happens
+  /// offline. So writes are never awaited.
+  void _send(Future<void> write, String action) {
+    unawaited(write.catchError((Object e) {
+      debugPrint('$action failed: $e');
+    }));
+  }
+
+  /// A reminder problem must not stop a note from being saved.
+  Future<void> _setReminder(Note note, {required bool replace}) async {
+    try {
+      if (replace) await NotificationService.cancelNoteReminder(note.id);
+      final time = note.reminderDateTime;
+      if (time != null && time.isAfter(DateTime.now())) {
+        await NotificationService.scheduleNoteReminder(
+          noteId: note.id,
+          noteTitle: note.title,
+          reminderTime: time,
+        );
+      }
+    } catch (e) {
+      debugPrint('Error setting reminder: $e');
+    }
+  }
+
   Future<void> addNote(Note note) async {
     if (_isGuestMode) {
       _notes.insert(0, note);
       _applyCustomOrder(_notes);
       notifyListeners();
       await _persistGuestNotes();
-      if (note.reminderDateTime != null) {
-        await NotificationService.scheduleNoteReminder(
-          noteId: note.id,
-          noteTitle: note.title,
-          reminderTime: note.reminderDateTime!,
-        );
-      }
-      return;
+    } else {
+      _send(_notesCollection.doc(note.id).set(note.toFirestore()),
+          'Adding note');
     }
-    try {
-      await _notesCollection.doc(note.id).set(note.toFirestore());
-      if (note.reminderDateTime != null) {
-        await NotificationService.scheduleNoteReminder(
-          noteId: note.id,
-          noteTitle: note.title,
-          reminderTime: note.reminderDateTime!,
-        );
-      }
-    } catch (e) {
-      debugPrint('Error adding note to Firestore: $e');
-      rethrow;
-    }
+    await _setReminder(note, replace: false);
   }
 
-  // Update note in Firestore
   Future<void> updateNote(Note note) async {
+    final idx = _notes.indexWhere((n) => n.id == note.id);
     if (_isGuestMode) {
-      final idx = _notes.indexWhere((n) => n.id == note.id);
       if (idx != -1) {
         _notes[idx] = note;
         notifyListeners();
         await _persistGuestNotes();
       }
-      await NotificationService.cancelNoteReminder(note.id);
-      if (note.reminderDateTime != null) {
-        await NotificationService.scheduleNoteReminder(
-          noteId: note.id,
-          noteTitle: note.title,
-          reminderTime: note.reminderDateTime!,
-        );
-      }
-      return;
+    } else {
+      final latest = keepUploadedLinks(note, idx == -1 ? null : _notes[idx]);
+      _send(_notesCollection.doc(note.id).update(latest.toFirestore()),
+          'Updating note');
     }
-    try {
-      await _notesCollection.doc(note.id).update(note.toFirestore());
-      await NotificationService.cancelNoteReminder(note.id);
-      if (note.reminderDateTime != null) {
-        await NotificationService.scheduleNoteReminder(
-          noteId: note.id,
-          noteTitle: note.title,
-          reminderTime: note.reminderDateTime!,
-        );
-      }
-    } catch (e) {
-      debugPrint('Error updating note in Firestore: $e');
-      rethrow;
-    }
+    await _setReminder(note, replace: true);
   }
 
-  // Delete note from Firestore
   Future<void> deleteNote(String id) async {
     if (_isGuestMode) {
-      await NotificationService.cancelNoteReminder(id);
       _notes.removeWhere((n) => n.id == id);
       notifyListeners();
       await _persistGuestNotes();
-      return;
+    } else {
+      _send(_notesCollection.doc(id).delete(), 'Deleting note');
     }
     try {
       await NotificationService.cancelNoteReminder(id);
-      await _notesCollection.doc(id).delete();
     } catch (e) {
-      debugPrint('Error deleting note from Firestore: $e');
-      rethrow;
+      debugPrint('Error cancelling reminder: $e');
     }
+  }
+
+  // ── Files ────────────────────────────────────────────────────────────────
+
+  void _startAttachmentSync() {
+    _stopAttachmentSync();
+    if (kIsWeb) return;
+    _attachmentSync = AttachmentSyncService(
+      notes: () => _notes,
+      resolve: LocalFiles.resolve,
+      exists: file_helper.fileExists,
+      upload: (item) async {
+        final bytes = await file_helper.getFileBytes(item.filePath);
+        return StorageHelper.uploadToFirebase(
+            bytes!, item.storagePath, item.contentType);
+      },
+      apply: _useUploadedLink,
+      download: (url) async {
+        final destination = LocalFiles.pathFor(LocalFiles.nameOf(url));
+        final bytes = await StorageHelper.downloadFromFirebase(url);
+        if (bytes == null) return;
+        // Write elsewhere first, so a half-written file is never opened.
+        await file_helper.writeFileBytes('$destination.part', bytes);
+        await file_helper.renameFile('$destination.part', destination);
+      },
+    )..start();
+  }
+
+  void _stopAttachmentSync() {
+    _attachmentSync?.stop();
+    _attachmentSync = null;
+  }
+
+  /// Changes only the uploaded fields, so edits made during the upload stay.
+  void _useUploadedLink(PendingUpload item, String url) {
+    final idx = _notes.indexWhere((n) => n.id == item.noteId);
+    if (idx == -1) return;
+    final current = attachmentsOf(_notes[idx]);
+    final changes = <String, dynamic>{
+      for (final field in item.fields)
+        if (current[field] == item.storedPath) field: url,
+    };
+    if (changes.isEmpty) return;
+    _send(_notesCollection.doc(item.noteId).update(changes), 'Saving file link');
   }
 
   Future<void> togglePin(String id) async {

@@ -143,7 +143,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         // AuthWrapper will navigate to LoginScreen
                       },
                       onSignIn: () async {
-                        await notesProvider.clearGuestData();
+                        await notesProvider.leaveGuestMode();
                         // AuthWrapper watches isGuestMode and falls through
                         // to LoginScreen since Firebase still has no user.
                       },

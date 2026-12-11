@@ -39,11 +39,9 @@ class _AuthWrapperState extends State<AuthWrapper> {
       final notesProvider = context.read<NotesProvider>();
       final usageProvider = context.read<UsageProvider>();
       if (user != null) {
-        // A guest who just completed real sign-in — copy their local notes
-        // into the new account before the Firestore stream takes over.
-        if (notesProvider.isGuestMode) {
-          await notesProvider.migrateGuestNotesToFirestore(user.uid);
-        }
+        // Copy any notes made as a guest into this account before the
+        // Firestore stream takes over. Does nothing if there are none.
+        await notesProvider.migrateGuestNotesToFirestore(user.uid);
         SubscriptionService.login(user.uid);
         usageProvider.refresh();
         if (_splashDone) {

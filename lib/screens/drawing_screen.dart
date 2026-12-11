@@ -1,13 +1,15 @@
+import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart' show kIsWeb, debugPrint;
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 import '../models/note.dart';
 import '../providers/notes_provider.dart';
 import '../utils/storage_helper.dart';
+import '../utils/local_files.dart';
+import '../l10n/app_localizations.dart';
 import '../utils/file_helper.dart' as file_helper;
 
 class DrawingScreen extends StatefulWidget {
@@ -23,9 +25,30 @@ class _DrawingScreenState extends State<DrawingScreen> {
   Color _selectedColor = Colors.black;
   double _strokeWidth = 3.0;
   bool _isEraser = false;
-  bool _isSaving = false;
   bool _isFullscreen = false;
   String? _selectedFolderId;
+
+  // Saved when the screen closes or the app goes to the background.
+  final String _noteId = const Uuid().v4();
+  Size _canvasSize = Size.zero;
+  int _savedStrokes = 0;
+  String? _savedFolderId;
+  bool _hasNote = false;
+  late final NotesProvider _notes;
+  late final AppLifecycleListener _lifecycle;
+
+  @override
+  void initState() {
+    super.initState();
+    _notes = context.read<NotesProvider>();
+    _lifecycle = AppLifecycleListener(onInactive: _save);
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
 
   // Folders that users can assign notes to
   static final List<Folder> _assignableFolders = Folder.defaultFolders
@@ -48,7 +71,11 @@ class _DrawingScreenState extends State<DrawingScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _finish();
+      },
+      child: Scaffold(
       backgroundColor: Colors.white,
       body: SafeArea(
         child: Stack(
@@ -106,6 +133,7 @@ class _DrawingScreenState extends State<DrawingScreen> {
               ),
           ],
         ),
+      ),
       ),
     );
   }
@@ -177,11 +205,11 @@ class _DrawingScreenState extends State<DrawingScreen> {
             isSelected: false,
             onTap: _clearCanvas,
           ),
-          // Save
+          // Done (the drawing saves itself)
           _buildQuickToolButton(
             icon: Icons.check,
             isSelected: false,
-            onTap: _isSaving ? null : _saveDrawing,
+            onTap: () => Navigator.pop(context),
             color: const Color(0xFF22C55E),
           ),
         ],
@@ -489,12 +517,20 @@ class _DrawingScreenState extends State<DrawingScreen> {
             ),
           ),
           const SizedBox(height: 16),
-          // Save button
+          // The drawing saves itself; this just closes the screen.
           SizedBox(
             width: double.infinity,
             height: 50,
-            child: ElevatedButton(
-              onPressed: _isSaving ? null : _saveDrawing,
+            child: ElevatedButton.icon(
+              onPressed: () => Navigator.pop(context),
+              icon: const Icon(Icons.check, size: 20),
+              label: Text(
+                AppLocalizations.of(context).done,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
               style: ElevatedButton.styleFrom(
                 backgroundColor: const Color(0xFF8B5CF6),
                 foregroundColor: Colors.white,
@@ -503,29 +539,6 @@ class _DrawingScreenState extends State<DrawingScreen> {
                 ),
                 elevation: 0,
               ),
-              child: _isSaving
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
-                      ),
-                    )
-                  : const Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(Icons.check, size: 20),
-                        SizedBox(width: 8),
-                        Text(
-                          'Save Drawing',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
             ),
           ),
         ],
@@ -703,6 +716,11 @@ class _DrawingScreenState extends State<DrawingScreen> {
   void _onPanStart(DragStartDetails details) {
     final renderBox = _canvasKey.currentContext?.findRenderObject() as RenderBox?;
     if (renderBox == null) return;
+    // Full screen is larger; keep the largest so no stroke is cut off.
+    _canvasSize = Size(
+      math.max(_canvasSize.width, renderBox.size.width),
+      math.max(_canvasSize.height, renderBox.size.height),
+    );
 
     final localPosition = renderBox.globalToLocal(details.globalPosition);
 
@@ -721,6 +739,11 @@ class _DrawingScreenState extends State<DrawingScreen> {
   void _onPanUpdate(DragUpdateDetails details) {
     final renderBox = _canvasKey.currentContext?.findRenderObject() as RenderBox?;
     if (renderBox == null) return;
+    // Full screen is larger; keep the largest so no stroke is cut off.
+    _canvasSize = Size(
+      math.max(_canvasSize.width, renderBox.size.width),
+      math.max(_canvasSize.height, renderBox.size.height),
+    );
 
     final localPosition = renderBox.globalToLocal(details.globalPosition);
 
@@ -742,88 +765,96 @@ class _DrawingScreenState extends State<DrawingScreen> {
     });
   }
 
-  Future<void> _saveDrawing() async {
-    debugPrint('DrawingScreen: _saveDrawing called');
+  /// Draws the strokes to a PNG. Works from the points, not the widget, so it
+  /// still works while the screen is closing.
+  static Future<Uint8List> _render(List<DrawingPoint?> points, Size size) async {
+    const scale = 3.0;
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..scale(scale);
+    DrawingPainter(points: points).paint(canvas, size);
+    final image = await recorder.endRecording().toImage(
+          (size.width * scale).ceil(),
+          (size.height * scale).ceil(),
+        );
+    final data = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    return data!.buffer.asUint8List();
+  }
+
+  /// Saves what has changed since the last save. Safe to call at any time.
+  Future<void> _save() async {
+    if (_points.length == _savedStrokes && _selectedFolderId == _savedFolderId) {
+      return;
+    }
+    // Cleared again: don't keep an empty drawing.
     if (_points.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please draw something first')),
-      );
+      _savedStrokes = 0;
+      if (_hasNote) {
+        _hasNote = false;
+        await _notes.deleteNote(_noteId);
+      }
       return;
     }
 
-    setState(() => _isSaving = true);
+    final points = List<DrawingPoint?>.of(_points);
+    final size = _canvasSize;
+    final folderId = _selectedFolderId;
+    final isNew = !_hasNote;
+    _savedStrokes = points.length;
+    _savedFolderId = folderId;
+    _hasNote = true;
 
     try {
-      debugPrint('DrawingScreen: Capturing drawing as image...');
-      // Capture the drawing as an image
-      final boundary = _canvasKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-      if (boundary == null) {
-        throw Exception('Could not capture drawing');
-      }
-
-      final image = await boundary.toImage(pixelRatio: 3.0);
-      debugPrint('DrawingScreen: Image captured, converting to bytes...');
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-      if (byteData == null) {
-        throw Exception('Could not convert drawing to image');
-      }
-
-      final bytes = byteData.buffer.asUint8List();
-      debugPrint('DrawingScreen: Got ${bytes.length} bytes');
+      final bytes = await _render(points, size);
       final fileName = 'drawing_${DateTime.now().millisecondsSinceEpoch}.png';
-      String imagePath;
-
-      // Upload to Firebase Storage on all platforms
-      debugPrint('DrawingScreen: Uploading to Firebase Storage...');
-      imagePath = await StorageHelper.uploadToFirebase(
-        bytes,
-        'drawings/$fileName',
-        'image/png',
-      );
-      debugPrint('DrawingScreen: Upload complete! URL: $imagePath');
-      if (!kIsWeb) {
-        // Also save locally for offline access
-        final directory = await getApplicationDocumentsDirectory();
-        final filePath = '${directory.path}/$fileName';
-        await file_helper.writeFileBytes(filePath, bytes);
+      final String imagePath;
+      if (kIsWeb) {
+        imagePath = await StorageHelper.uploadToFirebase(
+            bytes, 'drawings/$fileName', 'image/png');
+      } else {
+        // Saved on the phone; uploaded later when there is internet.
+        imagePath = LocalFiles.pathFor(fileName);
+        await file_helper.writeFileBytes(imagePath, bytes);
       }
 
-      // Create note
       final now = DateTime.now();
-      final note = Note(
-        id: const Uuid().v4(),
-        title: 'Drawing ${now.day}/${now.month}/${now.year}',
-        content: 'Hand-drawn sketch',
-        type: NoteType.drawing,
-        createdAt: now,
-        updatedAt: now,
-        imagePath: imagePath,
-        folderId: _selectedFolderId,
-      );
-
-      // Save note
-      if (mounted) {
-        final provider = Provider.of<NotesProvider>(context, listen: false);
-        await provider.addNote(note);
-
-        if (mounted) {
-          Navigator.pop(context);
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Drawing saved successfully!')),
-          );
-        }
+      final existing = _notes.notes.where((n) => n.id == _noteId).firstOrNull;
+      if (isNew || existing == null) {
+        await _notes.addNote(Note(
+          id: _noteId,
+          title: 'Drawing ${now.day}/${now.month}/${now.year}',
+          content: 'Hand-drawn sketch',
+          type: NoteType.drawing,
+          createdAt: now,
+          updatedAt: now,
+          imagePath: imagePath,
+          folderId: folderId,
+        ));
+      } else {
+        await _notes.updateNote(existing.copyWith(
+          imagePath: imagePath,
+          folderId: folderId,
+          clearFolder: folderId == null,
+          updatedAt: now,
+        ));
       }
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error saving drawing: $e')),
+      _savedStrokes = 0; // try again on the next save
+      _hasNote = !isNew;
+      debugPrint('DrawingScreen: could not save: $e');
+    }
+  }
+
+  void _finish() {
+    final messenger = ScaffoldMessenger.of(context);
+    final hasSomething = _points.isNotEmpty;
+    _save().then((_) {
+      if (hasSomething && _hasNote) {
+        messenger.showSnackBar(
+          const SnackBar(content: Text('Drawing saved successfully!')),
         );
       }
-    } finally {
-      if (mounted) {
-        setState(() => _isSaving = false);
-      }
-    }
+    });
   }
 }
 

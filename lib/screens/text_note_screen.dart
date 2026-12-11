@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../models/note.dart';
+import '../utils/note_autosaver.dart';
 import '../providers/notes_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/animated_notification.dart';
@@ -26,7 +27,9 @@ class _TextNoteModalState extends State<TextNoteModal> {
   bool _isFavorite = false;
   bool _isLocked = false;
   List<String> _tags = [];
-  bool _isEditing = false;
+  late final NoteAutosaver _autosave;
+  late final AppLifecycleListener _lifecycle;
+  String _untitled = '';
   String? _selectedFolderId;
   DateTime? _reminderDateTime;
   bool _aiEnhanceLoading = false;
@@ -39,7 +42,15 @@ class _TextNoteModalState extends State<TextNoteModal> {
   @override
   void initState() {
     super.initState();
-    _isEditing = widget.note != null;
+    final notes = context.read<NotesProvider>();
+    _autosave = NoteAutosaver(
+      initial: widget.note,
+      draft: _draft,
+      create: notes.addNote,
+      update: notes.updateNote,
+      delete: notes.deleteNote,
+    );
+    _lifecycle = AppLifecycleListener(onInactive: _autosave.flush);
     _titleController = TextEditingController(text: widget.note?.title ?? '');
     _contentController = TextEditingController(text: widget.note?.content ?? '');
     _tagController = TextEditingController();
@@ -51,10 +62,28 @@ class _TextNoteModalState extends State<TextNoteModal> {
       _selectedFolderId = widget.note!.folderId;
       _reminderDateTime = widget.note!.reminderDateTime;
     }
+    _titleController.addListener(_autosave.schedule);
+    _contentController.addListener(_autosave.schedule);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _untitled = AppLocalizations.of(context).untitledNote;
+  }
+
+  // Every setState here is a possible edit; the autosaver ignores the ones
+  // that didn't change the note.
+  @override
+  void setState(VoidCallback fn) {
+    super.setState(fn);
+    _autosave.schedule();
   }
 
   @override
   void dispose() {
+    _autosave.dispose();
+    _lifecycle.dispose();
     _titleController.dispose();
     _contentController.dispose();
     _tagController.dispose();
@@ -97,50 +126,45 @@ class _TextNoteModalState extends State<TextNoteModal> {
     });
   }
 
-  void _saveNote() {
-    if (_titleController.text.isEmpty && _contentController.text.isEmpty) {
-      Navigator.pop(context);
-      return;
-    }
-
-    final l10n = AppLocalizations.of(context);
-    final notesProvider = context.read<NotesProvider>();
+  /// The note as shown now, or null while a new note is still empty.
+  Note? _draft(Note? saved) {
+    final title = _titleController.text;
+    final content = _contentController.text;
+    if (widget.note == null && title.isEmpty && content.isEmpty) return null;
     final now = DateTime.now();
+    final base = saved ??
+        context.read<NotesProvider>().createNote(
+              title: _untitled,
+              content: '',
+              type: NoteType.text,
+            );
+    return base.copyWith(
+      title: title.isEmpty ? _untitled : title,
+      content: content,
+      updatedAt: now,
+      isFavorite: _isFavorite,
+      isLocked: _isLocked,
+      tags: List.of(_tags),
+      folderId: _selectedFolderId,
+      clearFolder: _selectedFolderId == null,
+      reminderDateTime: _reminderDateTime,
+      clearReminder: _reminderDateTime == null,
+    );
+  }
 
-    if (_isEditing && widget.note != null) {
-      final updatedNote = widget.note!.copyWith(
-        title: _titleController.text.isEmpty ? l10n.untitledNote : _titleController.text,
-        content: _contentController.text,
-        updatedAt: now,
-        isFavorite: _isFavorite,
-        isLocked: _isLocked,
-        tags: _tags,
-        folderId: _selectedFolderId,
-        reminderDateTime: _reminderDateTime,
-        clearReminder: _reminderDateTime == null,
-      );
-      notesProvider.updateNote(updatedNote);
-
-      Navigator.pop(context);
-      AnimatedNotification.show(context, type: NotificationType.updated);
-    } else {
-      final newNote = notesProvider.createNote(
-        title: _titleController.text.isEmpty ? l10n.untitledNote : _titleController.text,
-        content: _contentController.text,
-        type: NoteType.text,
-        folderId: _selectedFolderId,
-      );
-      final noteWithExtras = newNote.copyWith(
-        isFavorite: _isFavorite,
-        isLocked: _isLocked,
-        tags: _tags,
-        reminderDateTime: _reminderDateTime,
-      );
-      notesProvider.addNote(noteWithExtras);
-
-      Navigator.pop(context);
-      AnimatedNotification.show(context, type: NotificationType.created);
-    }
+  /// Runs as the editor closes, however it was closed.
+  void _finish() {
+    // A tag typed but not yet added still counts.
+    final tag = _tagController.text.trim();
+    if (tag.isNotEmpty && !_tags.contains(tag)) _tags.add(tag);
+    _autosave.flush();
+    if (!_autosave.hasChanged) return;
+    AnimatedNotification.show(
+      context,
+      type: _autosave.createdNote
+          ? NotificationType.created
+          : NotificationType.updated,
+    );
   }
 
   Future<void> _aiEnhance() async {
@@ -200,7 +224,11 @@ class _TextNoteModalState extends State<TextNoteModal> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    return Dialog(
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _finish();
+      },
+      child: Dialog(
       backgroundColor: Colors.transparent,
       insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 40),
       child: Container(
@@ -541,53 +569,34 @@ class _TextNoteModalState extends State<TextNoteModal> {
               ),
             ),
 
-            // Bottom buttons
+            // Changes are saved as you type, so there is nothing to confirm.
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: () => Navigator.pop(context),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: AppTheme.getTextSecondaryColor(context),
-                        side: BorderSide(color: AppTheme.getDividerColor(context)),
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      child: const Text('Cancel'),
+              child: Container(
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  gradient: AppTheme.fabGradient,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: ElevatedButton.icon(
+                  onPressed: () => Navigator.pop(context),
+                  icon: const Icon(Icons.check, size: 18),
+                  label: Text(l10n.done),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.transparent,
+                    foregroundColor: Colors.white,
+                    shadowColor: Colors.transparent,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
                     ),
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Container(
-                      decoration: BoxDecoration(
-                        gradient: AppTheme.fabGradient,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: ElevatedButton.icon(
-                        onPressed: _saveNote,
-                        icon: const Icon(Icons.check, size: 18),
-                        label: const Text('Save Note'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.transparent,
-                          foregroundColor: Colors.white,
-                          shadowColor: Colors.transparent,
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
           ],
         ),
+      ),
       ),
     );
   }

@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
 import '../models/note.dart';
 import 'storage_helper.dart';
+import 'local_files.dart';
 
 class ShareHelper {
   /// Share a note. Handles all note types.
@@ -95,6 +96,7 @@ class ShareHelper {
   /// Downloads remote URLs to a temp file first.
   static Future<File?> _resolveFile(String path) async {
     try {
+      path = LocalFiles.resolve(path);
       if (StorageHelper.isUrl(path)) {
         final response = await http.get(Uri.parse(path));
         if (response.statusCode == 200) {

@@ -14,6 +14,7 @@ import '../theme/app_theme.dart';
 import '../utils/image_helper.dart';
 import 'animated_notification.dart';
 import 'fullscreen_image_viewer.dart';
+import '../utils/local_files.dart';
 
 void showDocumentNoteModal(BuildContext context, Note note) {
   showDialog(
@@ -109,8 +110,10 @@ class _DocumentNoteModalState extends State<DocumentNoteModal> {
 
   /// Download the PDF from Firebase URL to temp dir and return local path.
   Future<String?> _downloadToTemp() async {
-    final url = _currentNote.pdfPath;
-    if (url == null) return null;
+    final stored = _currentNote.pdfPath;
+    if (stored == null) return null;
+    final url = LocalFiles.resolve(stored);
+    if (!LocalFiles.isRemote(url)) return url;
 
     setState(() => _isLoadingPdf = true);
     try {

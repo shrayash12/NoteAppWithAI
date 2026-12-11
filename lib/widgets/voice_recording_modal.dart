@@ -32,6 +32,8 @@ class _VoiceRecordingModalState extends State<VoiceRecordingModal> {
   String? _selectedFolderId;
 
   bool _isSaving = false;
+  bool _isStopping = false;
+  late final AppLifecycleListener _lifecycle;
 
   // Live waveform, driven by the recorder's real mic amplitude
   List<double> _waveformData = List.generate(25, (i) => 0.05);
@@ -57,7 +59,21 @@ class _VoiceRecordingModalState extends State<VoiceRecordingModal> {
   ];
 
   @override
+  void initState() {
+    super.initState();
+    // Leaving the app stops and saves, so the recording isn't lost. onHide,
+    // not onInactive: pulling down notifications must not end it.
+    _lifecycle = AppLifecycleListener(onHide: () {
+      if (_state == RecordingState.recording ||
+          _state == RecordingState.paused) {
+        _stopRecording();
+      }
+    });
+  }
+
+  @override
   void dispose() {
+    _lifecycle.dispose();
     _timer?.cancel();
     _amplitudeSub?.cancel();
     _recorder.dispose();
@@ -148,6 +164,9 @@ class _VoiceRecordingModalState extends State<VoiceRecordingModal> {
   }
 
   Future<void> _stopRecording() async {
+    // Stopping twice would lose the file path.
+    if (_isStopping) return;
+    _isStopping = true;
     try {
       _timer?.cancel();
       _amplitudeSub?.cancel();
@@ -165,8 +184,12 @@ class _VoiceRecordingModalState extends State<VoiceRecordingModal> {
           _recordingPath = path;
         });
       }
+      // Stopping saves the note; there is no separate Save step.
+      if (mounted) await _saveRecording();
     } catch (e) {
       debugPrint('Error stopping recording: $e');
+    } finally {
+      _isStopping = false;
     }
   }
 
@@ -187,10 +210,8 @@ class _VoiceRecordingModalState extends State<VoiceRecordingModal> {
 
     String? finalVoicePath;
 
-    if (notesProvider.isGuestMode && _recordingPath != null) {
-      // Guests skip Storage entirely — keep the recording local.
-      finalVoicePath = _recordingPath;
-    } else if (kIsWeb && _webBlobUrl != null) {
+    if (kIsWeb && _webBlobUrl != null) {
+      // Web has no phone storage, so it uploads now.
       try {
         // Fetch blob URL and upload to Firebase Storage
         final response = await http.get(Uri.parse(_webBlobUrl!));
@@ -213,25 +234,9 @@ class _VoiceRecordingModalState extends State<VoiceRecordingModal> {
         }
         return;
       }
-    } else if (_recordingPath != null) {
-      try {
-        // On native, upload to Firebase Storage for cross-device sync
-        final bytes = await file_helper.getFileBytes(_recordingPath!);
-        if (bytes != null) {
-          final fileName = 'voice_notes/${const Uuid().v4()}.m4a';
-          finalVoicePath = await StorageHelper.uploadToFirebase(
-            bytes,
-            fileName,
-            'audio/mp4',
-          );
-        } else {
-          finalVoicePath = _recordingPath;
-        }
-      } catch (e) {
-        debugPrint('Error uploading voice note to Firebase: $e');
-        // Fall back to local path if upload fails
-        finalVoicePath = _recordingPath;
-      }
+    } else {
+      // Saved on the phone; uploaded later when there is internet.
+      finalVoicePath = _recordingPath;
     }
 
     if (finalVoicePath == null) {
@@ -391,7 +396,14 @@ class _VoiceRecordingModalState extends State<VoiceRecordingModal> {
       orElse: () => _languages.first,
     );
 
-    return Dialog(
+    // Closing while recording stops and saves instead of throwing it away.
+    return PopScope(
+      canPop: _state != RecordingState.recording &&
+          _state != RecordingState.paused,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _stopRecording();
+      },
+      child: Dialog(
       backgroundColor: Colors.transparent,
       insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 40),
       child: Container(
@@ -588,7 +600,7 @@ class _VoiceRecordingModalState extends State<VoiceRecordingModal> {
                           ),
                         ),
                         Icon(
-                          Icons.cloud_upload_outlined,
+                          Icons.save_outlined,
                           color: accentColor,
                           size: 32,
                         ),
@@ -679,6 +691,7 @@ class _VoiceRecordingModalState extends State<VoiceRecordingModal> {
             ),
           ],
         ),
+      ),
       ),
     );
   }

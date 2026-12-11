@@ -52,7 +52,7 @@ Note _buildNoteFromScannerProvider(DocumentScannerProvider provider, {String? fo
     title: provider.title.isNotEmpty ? provider.title : 'Scanned Document',
     content: 'Scanned document – $pageCount page(s)',
     type: NoteType.document,
-    pdfPath: provider.uploadedPdfUrl ?? provider.localPdfPath,
+    pdfPath: provider.localPdfPath,
     imagePath: previewImagePath,
     originalImagePath: originalImagePath,
     folderId: folderId,
@@ -121,6 +121,7 @@ class _DocumentScannerEntryState extends State<_DocumentScannerEntry> {
 
   Future<void> _autoSaveAndShowResult(DocumentScannerProvider provider) async {
     final notesProvider = context.read<NotesProvider>();
+    await provider.keepPages();
     final folderId = provider.classification?.category.folderId;
     final note = _buildNoteFromScannerProvider(provider, folderId: folderId);
 
@@ -265,20 +266,14 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
 
   Future<void> _shareCurrentPdf() async {
     final provider = context.read<DocumentScannerProvider>();
-    final url = provider.uploadedPdfUrl;
-    if (url == null) return;
+    final path = provider.localPdfPath;
+    if (path == null) return;
 
     try {
-      // Share the Firebase URL directly as text if file not local
-      if (provider.localPdfPath != null &&
-          File(provider.localPdfPath!).existsSync()) {
-        await Share.shareXFiles(
-          [XFile(provider.localPdfPath!, mimeType: 'application/pdf')],
-          subject: provider.title,
-        );
-      } else {
-        await Share.share(url, subject: provider.title);
-      }
+      await Share.shareXFiles(
+        [XFile(path, mimeType: 'application/pdf')],
+        subject: provider.title,
+      );
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -297,13 +292,37 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
 
   Future<void> _generatePdf() async {
     final provider = context.read<DocumentScannerProvider>();
-    final isGuestMode = context.read<NotesProvider>().isGuestMode;
-    await provider.generateAndUpload(isGuestMode: isGuestMode);
+    await provider.generate();
+    // Save straight away; there is no separate Save step.
+    if (mounted && provider.state == DocumentScannerState.done) {
+      await _saveNote();
+    }
+  }
+
+  bool _saved = false;
+
+  /// Keeps the scan if the screen is closed before the PDF was made.
+  void _saveOnLeave() {
+    if (_saved) return;
+    final provider = context.read<DocumentScannerProvider>();
+    if (provider.displayPaths.isEmpty) return;
+    _saved = true;
+    final notesProvider = context.read<NotesProvider>();
+    final folderId = _selectedFolderId;
+    provider
+        .keepPages()
+        .then((_) => notesProvider.addNote(
+            _buildNoteFromScannerProvider(provider, folderId: folderId)))
+        .catchError((Object e) => debugPrint('Could not save scan: $e'));
   }
 
   Future<void> _saveNote() async {
+    if (_saved) return;
+    _saved = true;
     final provider = context.read<DocumentScannerProvider>();
     final notesProvider = context.read<NotesProvider>();
+    await provider.keepPages();
+    if (!mounted) return;
     final note = _buildNoteFromScannerProvider(provider, folderId: _selectedFolderId);
 
     try {
@@ -318,6 +337,7 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
         );
       }
     } catch (e) {
+      _saved = false; // allow another try
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Failed to save note: $e')),
@@ -333,11 +353,14 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
         final pages = provider.displayPaths;
         final isDone = provider.state == DocumentScannerState.done;
         final isGenerating =
-            provider.state == DocumentScannerState.generatingPdf ||
-                provider.state == DocumentScannerState.uploading;
+            provider.state == DocumentScannerState.generatingPdf;
         final isError = provider.state == DocumentScannerState.error;
 
-        return Scaffold(
+        return PopScope(
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop) _saveOnLeave();
+          },
+          child: Scaffold(
           backgroundColor: AppTheme.getBackgroundColor(context),
           appBar: AppBar(
             backgroundColor: AppTheme.getCardColor(context),
@@ -569,9 +592,7 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
                     // Progress indicator
                     if (isGenerating) ...[
                       Text(
-                        provider.state == DocumentScannerState.generatingPdf
-                            ? 'Generating PDF…'
-                            : 'Uploading to cloud…',
+                        'Generating PDF…',
                         style: TextStyle(
                             fontSize: 13, color: AppTheme.getTextSecondaryColor(context)),
                       ),
@@ -669,36 +690,12 @@ class _DocumentScannerScreenState extends State<DocumentScannerScreen> {
                       ),
                     ],
 
-                    const SizedBox(height: 12),
-
-                    // Save Document button
-                    SizedBox(
-                      width: double.infinity,
-                      height: 52,
-                      child: ElevatedButton(
-                        onPressed: _saveNote,
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: AppTheme.primaryPurple,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                          elevation: 0,
-                        ),
-                        child: const Text(
-                          'Save Document',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w600,
-                            fontSize: 16,
-                          ),
-                        ),
-                      ),
-                    ),
                   ],
                 ),
               ),
             ],
           ),
+        ),
         );
       },
     );

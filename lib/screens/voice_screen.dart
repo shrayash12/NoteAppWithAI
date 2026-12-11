@@ -8,6 +8,7 @@ import '../theme/app_theme.dart';
 import '../widgets/gradient_header.dart';
 import '../widgets/voice_recording_modal.dart';
 import '../utils/storage_helper.dart';
+import '../utils/local_files.dart';
 import '../utils/share_helper.dart';
 import '../l10n/app_localizations.dart';
 
@@ -79,10 +80,11 @@ class _VoiceScreenState extends State<VoiceScreen> {
           _isPlaying = false;
         });
         try {
-          if (StorageHelper.isUrl(note.voicePath)) {
-            await _audioPlayer.play(UrlSource(note.voicePath!));
+          final playPath = LocalFiles.resolve(note.voicePath!);
+          if (StorageHelper.isUrl(playPath)) {
+            await _audioPlayer.play(UrlSource(playPath));
           } else {
-            await _audioPlayer.play(DeviceFileSource(note.voicePath!));
+            await _audioPlayer.play(DeviceFileSource(playPath));
           }
         } finally {
           if (mounted) {

@@ -1,7 +1,6 @@
 import 'package:flutter/foundation.dart' show kIsWeb, debugPrint;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 import 'package:intl/intl.dart';
@@ -10,6 +9,7 @@ import '../providers/notes_provider.dart';
 import '../services/ocr_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/storage_helper.dart';
+import '../utils/local_files.dart';
 import '../utils/file_helper.dart' as file_helper;
 
 Future<bool?> showPhotoNoteModal(BuildContext context) {
@@ -210,30 +210,16 @@ class _PhotoNoteModalState extends State<PhotoNoteModal> {
         String savedPath;
         final fileName = 'photo_note_${const Uuid().v4()}.jpg';
 
-        if (notesProvider.isGuestMode) {
-          // Guests skip Storage entirely — keep the photo local.
-          final appDir = await getApplicationDocumentsDirectory();
-          savedPath = '${appDir.path}/$fileName';
-          await file_helper.copyFile(pickedFile.path, savedPath);
-          debugPrint('PhotoNoteModal: Guest mode, saved locally at $savedPath');
+        if (!kIsWeb) {
+          // Saved on the phone; uploaded later when there is internet.
+          savedPath = await LocalFiles.keep(pickedFile.path, fileName);
         } else {
-          // Upload to Firebase Storage on all platforms for reliable sync
-          debugPrint('PhotoNoteModal: Reading bytes from picked file...');
           final bytes = await pickedFile.readAsBytes();
-          debugPrint('PhotoNoteModal: Got ${bytes.length} bytes, uploading to Firebase...');
           savedPath = await StorageHelper.uploadToFirebase(
             bytes,
             'photos/$fileName',
             'image/jpeg',
           );
-          debugPrint('PhotoNoteModal: Upload complete, savedPath = $savedPath');
-
-          if (!kIsWeb) {
-            // Also save locally for offline access
-            final appDir = await getApplicationDocumentsDirectory();
-            final localPath = '${appDir.path}/$fileName';
-            await file_helper.copyFile(pickedFile.path, localPath);
-          }
         }
 
         // Create and save the note
@@ -248,7 +234,7 @@ class _PhotoNoteModalState extends State<PhotoNoteModal> {
           folderId: _selectedFolderId,
         );
 
-        debugPrint('PhotoNoteModal: Saving note to Firestore...');
+        debugPrint('PhotoNoteModal: Saving note...');
         await notesProvider.addNote(note);
         debugPrint('PhotoNoteModal: Note saved successfully!');
 

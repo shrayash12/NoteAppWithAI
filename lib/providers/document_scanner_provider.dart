@@ -1,4 +1,4 @@
-import 'dart:io';
+import 'package:uuid/uuid.dart';
 import 'package:cunning_document_scanner/cunning_document_scanner.dart';
 import 'package:flutter/foundation.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -6,7 +6,7 @@ import '../models/document_category.dart';
 import '../services/document_classifier_service.dart';
 import '../services/document_scanner_service.dart';
 import '../services/ocr_service.dart';
-import '../utils/storage_helper.dart';
+import '../utils/local_files.dart';
 
 enum DocumentScannerState {
   idle,
@@ -14,7 +14,6 @@ enum DocumentScannerState {
   enhancing,
   analyzing,
   generatingPdf,
-  uploading,
   done,
   error,
 }
@@ -24,7 +23,6 @@ class DocumentScannerProvider extends ChangeNotifier {
   List<String> _scannedImagePaths = [];
   List<String> _enhancedImagePaths = [];
   String? _localPdfPath;
-  String? _uploadedPdfUrl;
   String? _errorMessage;
   bool _enhanceEnabled = true;
   String _title = '';
@@ -37,7 +35,6 @@ class DocumentScannerProvider extends ChangeNotifier {
   List<String> get scannedImagePaths => _scannedImagePaths;
   List<String> get enhancedImagePaths => _enhancedImagePaths;
   String? get localPdfPath => _localPdfPath;
-  String? get uploadedPdfUrl => _uploadedPdfUrl;
   String? get errorMessage => _errorMessage;
   bool get enhanceEnabled => _enhanceEnabled;
   String get title => _title;
@@ -141,43 +138,35 @@ class DocumentScannerProvider extends ChangeNotifier {
     }
   }
 
-  /// Generate PDF and, unless [isGuestMode], upload it to Firebase Storage.
-  /// Guests keep the PDF local — Storage requires a signed-in user.
-  Future<void> generateAndUpload({required bool isGuestMode}) async {
+  /// Moves the scanned pages out of temporary storage, where the system could
+  /// clear them before they are uploaded.
+  Future<void> keepPages() async {
+    if (kIsWeb) return;
+    final kept = <String, String>{};
+    Future<String> keep(String path) async => kept[path] ??=
+        await LocalFiles.keep(path, 'scan_${const Uuid().v4()}.jpg');
+    _scannedImagePaths = [for (final p in _scannedImagePaths) await keep(p)];
+    _enhancedImagePaths = [for (final p in _enhancedImagePaths) await keep(p)];
+  }
+
+  /// Generates the PDF on the phone. It is uploaded later with the note.
+  Future<void> generate() async {
     final paths = displayPaths;
     if (paths.isEmpty) return;
 
     try {
-      // Generate PDF
       _state = DocumentScannerState.generatingPdf;
       notifyListeners();
 
-      _localPdfPath = await _service.generatePdf(paths, _title);
-
-      if (isGuestMode) {
-        _uploadedPdfUrl = null;
-        _state = DocumentScannerState.done;
-        notifyListeners();
-        return;
-      }
-
-      // Upload to Firebase Storage
-      _state = DocumentScannerState.uploading;
-      notifyListeners();
-
-      final pdfBytes = await File(_localPdfPath!).readAsBytes();
-      final fileName = 'pdfs/${_localPdfPath!.split('/').last}';
-      _uploadedPdfUrl = await StorageHelper.uploadToFirebase(
-        pdfBytes,
-        fileName,
-        'application/pdf',
-      );
+      final temporary = await _service.generatePdf(paths, _title);
+      _localPdfPath = await LocalFiles.keep(
+          temporary, temporary.split('/').last.replaceAll(' ', '_'));
 
       _state = DocumentScannerState.done;
       notifyListeners();
     } catch (e) {
       _state = DocumentScannerState.error;
-      _errorMessage = 'Failed to generate or upload PDF: $e';
+      _errorMessage = 'Failed to generate PDF: $e';
       notifyListeners();
     }
   }
@@ -187,7 +176,6 @@ class DocumentScannerProvider extends ChangeNotifier {
     _scannedImagePaths = [];
     _enhancedImagePaths = [];
     _localPdfPath = null;
-    _uploadedPdfUrl = null;
     _errorMessage = null;
     _enhanceEnabled = true;
     _title = '';

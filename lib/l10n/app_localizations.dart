@@ -64,6 +64,7 @@ class AppLocalizations {
 
   static const Map<String, Map<String, String>> _data = {
     'en': {
+      'done': 'Done',
       // Navigation
       'nav_home': 'Home',
       'nav_folders': 'Folders',
@@ -213,6 +214,7 @@ class AppLocalizations {
       'moved_to_folder': 'Moved "{title}" to {folder}',
     },
     'es': {
+      'done': 'Listo',
       'nav_home': 'Inicio',
       'nav_folders': 'Carpetas',
       'nav_voice': 'Voz',
@@ -330,6 +332,7 @@ class AppLocalizations {
       'moved_to_folder': 'Movido "{title}" a {folder}',
     },
     'fr': {
+      'done': 'Terminé',
       'nav_home': 'Accueil',
       'nav_folders': 'Dossiers',
       'nav_voice': 'Voix',
@@ -447,6 +450,7 @@ class AppLocalizations {
       'moved_to_folder': 'Déplacé "{title}" vers {folder}',
     },
     'de': {
+      'done': 'Fertig',
       'nav_home': 'Startseite',
       'nav_folders': 'Ordner',
       'nav_voice': 'Sprache',
@@ -564,6 +568,7 @@ class AppLocalizations {
       'moved_to_folder': '"{title}" nach {folder} verschoben',
     },
     'ar': {
+      'done': 'تم',
       'nav_home': 'الرئيسية',
       'nav_folders': 'المجلدات',
       'nav_voice': 'الصوت',
@@ -681,6 +686,7 @@ class AppLocalizations {
       'moved_to_folder': 'تم نقل "{title}" إلى {folder}',
     },
     'hi': {
+      'done': 'हो गया',
       'nav_home': 'होम',
       'nav_folders': 'फ़ोल्डर',
       'nav_voice': 'आवाज़',
@@ -798,6 +804,7 @@ class AppLocalizations {
       'moved_to_folder': '"{title}" को {folder} में स्थानांतरित किया',
     },
     'zh': {
+      'done': '完成',
       'nav_home': '主页',
       'nav_folders': '文件夹',
       'nav_voice': '录音',
@@ -915,6 +922,7 @@ class AppLocalizations {
       'moved_to_folder': '已将"{title}"移动到{folder}',
     },
     'ja': {
+      'done': '完了',
       'nav_home': 'ホーム',
       'nav_folders': 'フォルダ',
       'nav_voice': '音声',
@@ -1032,6 +1040,7 @@ class AppLocalizations {
       'moved_to_folder': '"{title}"を{folder}に移動しました',
     },
     'pt': {
+      'done': 'Concluído',
       'nav_home': 'Início',
       'nav_folders': 'Pastas',
       'nav_voice': 'Voz',
@@ -1149,6 +1158,7 @@ class AppLocalizations {
       'moved_to_folder': 'Movido "{title}" para {folder}',
     },
     'it': {
+      'done': 'Fine',
       'nav_home': 'Home',
       'nav_folders': 'Cartelle',
       'nav_voice': 'Voce',
@@ -1266,6 +1276,7 @@ class AppLocalizations {
       'moved_to_folder': 'Spostato "{title}" in {folder}',
     },
     'ko': {
+      'done': '완료',
       'nav_home': '홈',
       'nav_folders': '폴더',
       'nav_voice': '음성',
@@ -1467,6 +1478,7 @@ class AppLocalizations {
   String get sortOldest => t('sort_oldest');
   String get sortAZ => t('sort_az');
   String get applyFilters => t('apply_filters');
+  String get done => t('done');
   String get foldersSubtitle => t('folders_subtitle');
   String get dropNotesHere => t('drop_notes_here');
   String get allNotes => t('all_notes');

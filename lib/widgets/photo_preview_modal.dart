@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 import '../models/note.dart';
@@ -13,6 +12,7 @@ import '../services/ocr_service.dart';
 import '../theme/app_theme.dart';
 import 'animated_notification.dart';
 import '../utils/storage_helper.dart';
+import '../utils/local_files.dart';
 import '../utils/image_helper.dart';
 import '../utils/file_helper.dart' as file_helper;
 import 'fullscreen_image_viewer.dart';
@@ -112,25 +112,16 @@ class _PhotoPreviewModalState extends State<PhotoPreviewModal> {
         String savedPath;
         final fileName = 'photo_note_${const Uuid().v4()}.jpg';
 
-        if (notesProvider.isGuestMode) {
-          // Guests skip Storage entirely — keep the photo local.
-          final appDir = await getApplicationDocumentsDirectory();
-          savedPath = '${appDir.path}/$fileName';
-          await file_helper.copyFile(pickedFile.path, savedPath);
+        if (!kIsWeb) {
+          // Saved on the phone; uploaded later when there is internet.
+          savedPath = await LocalFiles.keep(pickedFile.path, fileName);
         } else {
-          // Upload to Firebase Storage on all platforms
           final bytes = await pickedFile.readAsBytes();
           savedPath = await StorageHelper.uploadToFirebase(
             bytes,
             'photos/$fileName',
             'image/jpeg',
           );
-          if (!kIsWeb) {
-            // Also save locally for offline access
-            final appDir = await getApplicationDocumentsDirectory();
-            final localPath = '${appDir.path}/$fileName';
-            await file_helper.copyFile(pickedFile.path, localPath);
-          }
         }
 
         // Update the note
@@ -189,19 +180,9 @@ class _PhotoPreviewModalState extends State<PhotoPreviewModal> {
         }
 
         final fileName = 'photo_note_${const Uuid().v4()}.jpg';
-        String savedPath;
-        if (notesProvider.isGuestMode) {
-          // Guests skip Storage entirely — copy into app storage for permanence.
-          final appDir = await getApplicationDocumentsDirectory();
-          savedPath = '${appDir.path}/$fileName';
-          await file_helper.copyFile(scannedPaths.first, savedPath);
-        } else {
-          final bytes = await file_helper.getFileBytes(scannedPaths.first);
-          savedPath = bytes != null
-              ? await StorageHelper.uploadToFirebase(
-                  bytes, 'photos/$fileName', 'image/jpeg')
-              : scannedPaths.first;
-        }
+        // Document scanning isn't available on web, so this is always a phone.
+        final savedPath =
+            await LocalFiles.keep(scannedPaths.first, fileName);
 
         final updatedNote = _currentNote.copyWith(
           imagePath: savedPath,

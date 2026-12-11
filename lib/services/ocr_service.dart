@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
+import '../utils/local_files.dart';
 
 class OcrService {
   /// Extract text from a single local file path or remote URL.
@@ -52,6 +53,7 @@ class OcrService {
   /// If [path] is a URL, download it to a temp file and return the local path.
   /// If it's already a local path, return it as-is.
   Future<String?> _resolveToLocalPath(String path) async {
+    path = LocalFiles.resolve(path);
     if (path.startsWith('http://') || path.startsWith('https://')) {
       try {
         final response = await http.get(Uri.parse(path));

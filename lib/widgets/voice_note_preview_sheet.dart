@@ -9,6 +9,7 @@ import '../models/note.dart';
 import '../providers/notes_provider.dart';
 import '../theme/app_theme.dart';
 import '../utils/storage_helper.dart';
+import '../utils/local_files.dart';
 
 /// Self-contained voice-note preview — owns its own [AudioPlayer] rather
 /// than sharing one with a parent screen's inline-list playback, so it can
@@ -67,8 +68,8 @@ class _VoiceNotePreviewSheetState extends State<VoiceNotePreviewSheet> {
     if (path == null) return;
     setState(() => _isLoading = true);
     try {
-      String playPath = path;
-      if (StorageHelper.isUrl(path)) {
+      String playPath = LocalFiles.resolve(path);
+      if (StorageHelper.isUrl(playPath)) {
         final dir = await getTemporaryDirectory();
         final tempFile = File('${dir.path}/voice_${widget.note.id}.m4a');
         if (!tempFile.existsSync()) {
