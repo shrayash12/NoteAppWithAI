@@ -4,6 +4,7 @@ exports.onNoteWritten = exports.revenueCatWebhook = exports.deleteAccount = expo
 const admin = require("firebase-admin");
 const https_1 = require("firebase-functions/v2/https");
 const firestore_1 = require("firebase-functions/v2/firestore");
+const account_1 = require("./account");
 const conflict_1 = require("./conflict");
 const params_1 = require("firebase-functions/params");
 const generative_ai_1 = require("@google/generative-ai");
@@ -69,44 +70,25 @@ exports.getUsageStatus = (0, https_1.onCall)({ region: "us-central1" }, async (r
     return (0, subscription_1.getUsageSummary)(request.auth.uid);
 });
 // Fields on a note document that may hold a Firebase Storage download URL.
-const NOTE_STORAGE_FIELDS = [
-    "imagePath",
-    "originalImagePath",
-    "voicePath",
-    "pdfPath",
-];
-// Permanently deletes a user's account: their uploaded files, all Firestore
-// data, and the Firebase Auth account itself. Routed through a callable
+// Permanently deletes a user's account: their backups, uploaded files, all
+// Firestore data, and the Firebase Auth account itself. Routed through a callable
 // (rather than client-side `currentUser.delete()`) so it isn't subject to
 // Firebase Auth's "requires-recent-login" restriction — the callable only
 // needs a valid ID token, not a freshly-issued one.
-exports.deleteAccount = (0, https_1.onCall)({ region: "us-central1" }, async (request) => {
+exports.deleteAccount = (0, https_1.onCall)({ region: "us-central1", timeoutSeconds: 300 }, async (request) => {
     if (!request.auth) {
         throw new https_1.HttpsError("unauthenticated", "You must be signed in.");
     }
     const uid = request.auth.uid;
     const userRef = admin.firestore().collection("users").doc(uid);
     const bucket = admin.storage().bucket();
+    // Backups go first and must succeed. If they can't be removed, nothing
+    // else is deleted, so the person can sign in and try again.
+    await (0, account_1.deleteBackups)(bucket, uid);
     // Best-effort: delete each note's Storage files before wiping Firestore.
+    // Notes in the trash are in the same collection.
     const notesSnap = await userRef.collection("notes").get();
-    for (const doc of notesSnap.docs) {
-        const data = doc.data();
-        for (const field of NOTE_STORAGE_FIELDS) {
-            const url = data[field];
-            if (typeof url === "string" &&
-                url.startsWith("https://firebasestorage.googleapis.com/")) {
-                try {
-                    const match = url.match(/\/o\/([^?]+)/);
-                    if (match) {
-                        await bucket.file(decodeURIComponent(match[1])).delete();
-                    }
-                }
-                catch (e) {
-                    console.warn(`deleteAccount: failed to delete storage file for note ${doc.id}:`, e);
-                }
-            }
-        }
-    }
+    await (0, account_1.deleteNoteFiles)(bucket, notesSnap.docs.map((d) => d.data()));
     try {
         await bucket.file(`profile_photos/${uid}.jpg`).delete();
     }

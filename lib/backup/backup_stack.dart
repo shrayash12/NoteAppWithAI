@@ -10,7 +10,7 @@ import 'restore_service.dart';
 
 /// Matches `version:` in pubspec.yaml. Shown with each backup so it is clear
 /// which app made it. Update it with the app version.
-const kAppVersion = '1.0.0+12';
+const kAppVersion = '1.1.0+13';
 
 /// The backup parts for one signed-in account, built the same way in the app
 /// and in the background task.

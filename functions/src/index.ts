@@ -1,6 +1,7 @@
 import * as admin from "firebase-admin";
 import {onCall, onRequest, HttpsError} from "firebase-functions/v2/https";
 import {onDocumentWritten} from "firebase-functions/v2/firestore";
+import {deleteBackups, deleteNoteFiles} from "./account";
 import {DELETE_FIELD, Doc, isConflict, planConflict} from "./conflict";
 import {defineSecret} from "firebase-functions/params";
 import {GoogleGenerativeAI} from "@google/generative-ai";
@@ -114,20 +115,13 @@ export const getUsageStatus = onCall(
 );
 
 // Fields on a note document that may hold a Firebase Storage download URL.
-const NOTE_STORAGE_FIELDS = [
-  "imagePath",
-  "originalImagePath",
-  "voicePath",
-  "pdfPath",
-];
-
-// Permanently deletes a user's account: their uploaded files, all Firestore
-// data, and the Firebase Auth account itself. Routed through a callable
+// Permanently deletes a user's account: their backups, uploaded files, all
+// Firestore data, and the Firebase Auth account itself. Routed through a callable
 // (rather than client-side `currentUser.delete()`) so it isn't subject to
 // Firebase Auth's "requires-recent-login" restriction — the callable only
 // needs a valid ID token, not a freshly-issued one.
 export const deleteAccount = onCall(
-  {region: "us-central1"},
+  {region: "us-central1", timeoutSeconds: 300},
   async (request) => {
     if (!request.auth) {
       throw new HttpsError("unauthenticated", "You must be signed in.");
@@ -136,30 +130,14 @@ export const deleteAccount = onCall(
     const userRef = admin.firestore().collection("users").doc(uid);
     const bucket = admin.storage().bucket();
 
+    // Backups go first and must succeed. If they can't be removed, nothing
+    // else is deleted, so the person can sign in and try again.
+    await deleteBackups(bucket, uid);
+
     // Best-effort: delete each note's Storage files before wiping Firestore.
+    // Notes in the trash are in the same collection.
     const notesSnap = await userRef.collection("notes").get();
-    for (const doc of notesSnap.docs) {
-      const data = doc.data();
-      for (const field of NOTE_STORAGE_FIELDS) {
-        const url = data[field];
-        if (
-          typeof url === "string" &&
-          url.startsWith("https://firebasestorage.googleapis.com/")
-        ) {
-          try {
-            const match = url.match(/\/o\/([^?]+)/);
-            if (match) {
-              await bucket.file(decodeURIComponent(match[1])).delete();
-            }
-          } catch (e) {
-            console.warn(
-              `deleteAccount: failed to delete storage file for note ${doc.id}:`,
-              e
-            );
-          }
-        }
-      }
-    }
+    await deleteNoteFiles(bucket, notesSnap.docs.map((d) => d.data()));
     try {
       await bucket.file(`profile_photos/${uid}.jpg`).delete();
     } catch (e) {
