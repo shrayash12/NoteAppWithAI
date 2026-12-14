@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -12,6 +13,7 @@ import '../screens/upgrade_screen.dart';
 import '../theme/app_theme.dart';
 import '../widgets/gradient_header.dart';
 import '../utils/notification_service.dart';
+import '../services/app_lock.dart';
 import '../utils/app_lock_service.dart';
 import '../utils/storage_helper.dart';
 import '../services/account_service.dart';
@@ -75,6 +77,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _handleAppLockToggle(
       BuildContext context, bool value, NotesProvider notesProvider) async {
     if (value) {
+      // App Lock already has a PIN; asking for a new one would replace it
+      // without checking the old one.
+      if (AppLock.instance.enabled && await AppLockService.hasPinSet()) {
+        await notesProvider.setAppLock(true);
+        return;
+      }
+      if (!context.mounted) return;
       // Turning ON: require PIN setup
       final pinSet = await _showPinSetupSheet(context);
       if (pinSet == true && context.mounted) {
@@ -94,9 +103,60 @@ class _SettingsScreenState extends State<SettingsScreen> {
       );
       if (unlocked == true && context.mounted) {
         await notesProvider.setAppLock(false);
-        await AppLockService.clearPin();
+        if (!AppLock.instance.enabled) await AppLockService.clearPin();
       }
     }
+  }
+
+  Future<void> _handleWholeAppLockToggle(
+      BuildContext context, bool value, NotesProvider notesProvider) async {
+    final lock = AppLock.instance;
+    if (value) {
+      final reuse = notesProvider.appLockEnabled && await AppLockService.hasPinSet();
+      if (!context.mounted) return;
+      if (reuse || await _showPinSetupSheet(context) == true) {
+        await lock.setEnabled(true);
+      }
+    } else {
+      final unlocked = await showModalBottomSheet<bool>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (_) => LockBottomSheet(biometricEnabled: notesProvider.biometricEnabled),
+      );
+      if (unlocked == true) {
+        await lock.setEnabled(false);
+        if (!notesProvider.appLockEnabled) await AppLockService.clearPin();
+      }
+    }
+  }
+
+  String _lockDelayLabel(AppLocalizations l10n, Duration d) => d == Duration.zero
+      ? l10n.appLockImmediately
+      : l10n.appLockAfterMinutes.replaceAll('{n}', '${d.inMinutes}');
+
+  void _showLockDelayPicker(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppTheme.getCardColor(context),
+      builder: (sheet) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final d in AppLock.delays)
+              ListTile(
+                title: Text(_lockDelayLabel(l10n, d)),
+                trailing: d == AppLock.instance.delay ? const Icon(Icons.check) : null,
+                onTap: () {
+                  AppLock.instance.setDelay(d);
+                  Navigator.pop(sheet);
+                },
+              ),
+          ],
+        ),
+      ),
+    );
   }
 
   /// Shows a two-step PIN setup sheet. Returns true when PIN is saved.
@@ -429,7 +489,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               activeColor: AppTheme.accentColor(notesProvider.themeColorIndex),
                             ),
                           ),
-                          if (notesProvider.appLockEnabled) ...[
+                          if (!kIsWeb)
+                            ListenableBuilder(
+                              listenable: AppLock.instance,
+                              builder: (context, _) => Column(
+                                children: [
+                                  _SettingsDivider(color: dividerColor),
+                                  _SettingsTile(
+                                    icon: Icons.phonelink_lock,
+                                    title: l10n.appLockTitle,
+                                    subtitle: AppLock.instance.enabled
+                                        ? l10n.appLockOn
+                                        : l10n.appLockOff,
+                                    iconColor: iconColor,
+                                    textColor: textPrimary,
+                                    trailing: Switch(
+                                      value: AppLock.instance.enabled,
+                                      onChanged: (value) => _handleWholeAppLockToggle(
+                                          context, value, notesProvider),
+                                      activeColor: AppTheme.accentColor(notesProvider.themeColorIndex),
+                                    ),
+                                  ),
+                                  if (AppLock.instance.enabled) ...[
+                                    _SettingsDivider(color: dividerColor),
+                                    _SettingsTile(
+                                      icon: Icons.timer_outlined,
+                                      title: l10n.appLockAfter,
+                                      subtitle: _lockDelayLabel(l10n, AppLock.instance.delay),
+                                      iconColor: iconColor,
+                                      textColor: textPrimary,
+                                      trailing: Icon(Icons.chevron_right, color: iconColor),
+                                      onTap: () => _showLockDelayPicker(context),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ListenableBuilder(
+                            listenable: AppLock.instance,
+                            builder: (context, _) => Column(children: [
+                          if (notesProvider.appLockEnabled || AppLock.instance.enabled) ...[
                             _SettingsDivider(color: dividerColor),
                             _SettingsTile(
                               icon: Icons.fingerprint,
@@ -446,6 +545,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ),
                             ),
                           ],
+                            ]),
+                          ),
                         ],
                       ),
                     ),

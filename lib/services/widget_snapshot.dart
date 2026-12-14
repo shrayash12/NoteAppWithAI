@@ -75,6 +75,7 @@ String _widgetTitle(Note note) {
 WidgetSnapshot buildWidgetSnapshot(
   List<Note> notes, {
   required bool signedIn,
+  bool hideTitles = false,
 }) {
   if (!signedIn) return const WidgetSnapshot(signedIn: false, notes: []);
 
@@ -89,9 +90,9 @@ WidgetSnapshot buildWidgetSnapshot(
         .take(WidgetSnapshot.maxNotes)
         .map((n) => WidgetNoteEntry(
               id: n.id,
-              title: _widgetTitle(n),
+              title: hideTitles ? WidgetSnapshot.lockedTitle : _widgetTitle(n),
               type: n.type.name,
-              locked: n.isLocked,
+              locked: hideTitles || n.isLocked,
               updatedAtMs: n.updatedAt.millisecondsSinceEpoch,
             ))
         .toList(),

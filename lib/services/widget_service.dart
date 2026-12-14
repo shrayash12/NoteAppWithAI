@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:home_widget/home_widget.dart';
 import '../providers/notes_provider.dart';
+import 'app_lock.dart';
 import 'widget_link_router.dart';
 import 'widget_snapshot.dart';
 
@@ -58,6 +59,9 @@ class WidgetService {
     _provider?.removeListener(_schedule);
     _provider = provider;
     provider.addListener(_schedule);
+    AppLock.instance
+      ..removeListener(_schedule)
+      ..addListener(_schedule);
     _schedule();
   }
 
@@ -75,8 +79,12 @@ class WidgetService {
     // While notes are still loading the list is empty; don't blank the widget.
     if (signedIn && provider.isLoading) return;
 
-    final json =
-        buildWidgetSnapshot(provider.notes, signedIn: signedIn).toJsonString();
+    final json = buildWidgetSnapshot(
+      provider.notes,
+      signedIn: signedIn,
+      // With App Lock on, the home screen shows no note titles either.
+      hideTitles: AppLock.instance.enabled,
+    ).toJsonString();
     if (json == _lastWritten) return;
 
     try {

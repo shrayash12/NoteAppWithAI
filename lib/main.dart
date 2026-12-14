@@ -16,6 +16,7 @@ import 'providers/locale_provider.dart';
 import 'providers/usage_provider.dart';
 import 'screens/auth_wrapper.dart';
 import 'screens/main_screen.dart';
+import 'services/app_lock.dart';
 import 'services/shortcut_service.dart';
 import 'services/widget_service.dart';
 import 'services/subscription_service.dart';
@@ -23,6 +24,7 @@ import 'theme/app_theme.dart';
 import 'utils/note_opener.dart';
 import 'utils/notification_service.dart';
 import 'utils/local_files.dart';
+import 'widgets/app_lock_gate.dart';
 import 'widgets/shimmer_widgets.dart';
 
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
@@ -45,6 +47,11 @@ void main() async {
     ..setMaxDownloadRetryTime(const Duration(seconds: 30))
     ..setMaxOperationRetryTime(const Duration(seconds: 30));
   await LocalFiles.init();
+
+  // Before runApp, so no note is drawn before the lock screen, and so the
+  // lock hears the back button before the app's pages do.
+  await AppLock.instance.load();
+  WidgetsBinding.instance.addObserver(AppLock.instance);
 
   await GoogleSignIn.instance.initialize(
     serverClientId:
@@ -126,6 +133,11 @@ class SmartNotesApp extends StatelessWidget {
               GlobalWidgetsLocalizations.delegate,
               GlobalCupertinoLocalizations.delegate,
             ],
+            builder: (context, child) => AppLockGate(
+              lock: AppLock.instance,
+              actions: AppLockActions(navigatorKey),
+              child: child!,
+            ),
             home: const AuthWrapper(),
           );
         },

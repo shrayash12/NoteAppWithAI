@@ -48,7 +48,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Used to take photos and scan documents for your notes</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>Used to unlock locked notes</string>
+	<string>Used to unlock SmartNotes and your locked notes</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Used to record voice notes</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
