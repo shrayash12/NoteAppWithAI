@@ -227,6 +227,29 @@ void main() {
       expect(cloud.records['alice']!.length, 1);
     });
 
+    test('a missing attachment is reported with its reason, and only retryable ones are retried', () async {
+      final p = phone();
+      await p.setUpKey();
+      p.setNotes([
+        makeNote('here', voice: '/old/phone/a.m4a'),
+        makeNote('cloud', voice: 'https://example.test/o/voice_notes%2Fb.m4a?alt=media'),
+      ]);
+      await p.backup.start('alice');
+      expect(await p.backup.backUp(), BackupOutcome.done);
+      expect(
+          {for (final m in p.backup.missing) m.noteId: m.reason},
+          {'here': MissingReason.notOnPhone, 'cloud': MissingReason.download});
+
+      // The download works now: Back Up Now tries again though no note changed.
+      p.attachments.byName['voice_notes%2Fb.m4a'] = Uint8List.fromList([1]);
+      expect(await p.backup.backUp(), BackupOutcome.done);
+      expect(p.backup.missing.map((m) => m.noteId), ['here']);
+
+      // A file that simply isn't on this phone doesn't cause repeat backups.
+      expect(await p.backup.backUp(), BackupOutcome.upToDate);
+      expect(cloud.records['alice']!.length, 2);
+    });
+
     test('7. changes make a new backup point; several are kept', () async {
       final p = phone();
       await p.setUpKey();

@@ -113,6 +113,49 @@ Map<String, Object?> readBackedUpSettings(SharedPreferences prefs) => {
         if (prefs.containsKey(e.key)) e.key: prefs.get(e.key),
     };
 
+/// Why an attachment could not be put in a backup.
+enum MissingReason {
+  /// The note points at a file on a phone, and it isn't on this one.
+  notOnPhone,
+
+  /// The note points at a cloud file that no longer exists.
+  gone,
+
+  /// The cloud refused to hand it over (security rules).
+  blocked,
+
+  /// The download failed; it may work next time.
+  download,
+
+  /// The file has a name the backup can't store safely.
+  badName,
+}
+
+/// Worth trying again later without anything else changing.
+bool isRetryable(MissingReason r) =>
+    r == MissingReason.blocked || r == MissingReason.download;
+
+/// One attachment left out of a backup. No file names or note text.
+class MissingAttachment {
+  final String noteId;
+
+  /// 'voice', 'photo' or 'document'.
+  final String kind;
+  final MissingReason reason;
+  const MissingAttachment(this.noteId, this.kind, this.reason);
+
+  Map<String, dynamic> toJson() => {'noteId': noteId, 'kind': kind, 'reason': reason.name};
+
+  factory MissingAttachment.fromJson(Map<String, dynamic> j) => MissingAttachment(
+      j['noteId'] as String, j['kind'] as String, MissingReason.values.byName(j['reason'] as String));
+}
+
+/// Thrown by an [AttachmentReader] that knows why it failed.
+class AttachmentUnavailable implements Exception {
+  final MissingReason reason;
+  const AttachmentUnavailable(this.reason);
+}
+
 /// Gets the bytes of an attachment, from the phone or from the cloud.
 abstract class AttachmentReader {
   /// Null if the file can't be found or fetched.
@@ -124,15 +167,24 @@ class DeviceAttachmentReader implements AttachmentReader {
 
   @override
   Future<Uint8List?> read(String storedPath) async {
+    final local = LocalFiles.resolve(storedPath);
+    if (!LocalFiles.isRemote(local)) {
+      final bytes = await file_helper.getFileBytes(local);
+      if (bytes == null) throw const AttachmentUnavailable(MissingReason.notOnPhone);
+      return bytes;
+    }
     try {
-      final local = LocalFiles.resolve(storedPath);
-      if (!LocalFiles.isRemote(local)) {
-        return await file_helper.getFileBytes(local);
-      }
       return await StorageHelper.downloadFromFirebase(local);
+    } on FirebaseException catch (e) {
+      debugPrint('Backup: an attachment download failed (${e.code})');
+      throw AttachmentUnavailable(switch (e.code) {
+        'object-not-found' => MissingReason.gone,
+        'unauthorized' || 'unauthenticated' => MissingReason.blocked,
+        _ => MissingReason.download,
+      });
     } catch (e) {
       debugPrint('Backup: an attachment could not be read (${e.runtimeType})');
-      return null;
+      throw const AttachmentUnavailable(MissingReason.download);
     }
   }
 }
@@ -149,7 +201,9 @@ class BuiltBackup {
   final int attachmentCount;
   final int missingAttachments;
   final int versionCount;
+  final List<MissingAttachment> missing;
   const BuiltBackup({
+    this.missing = const [],
     required this.noteCount,
     required this.trashedCount,
     required this.attachmentCount,
@@ -187,14 +241,31 @@ Future<BuiltBackup> buildBackupContainer({
     writer.addJson('settings.json', data.settings);
 
     final done = <String>{};
-    var stored = 0, missing = 0;
+    var stored = 0;
+    final missing = <MissingAttachment>[];
     for (final note in data.notes) {
-      for (final path in attachmentPaths(note)) {
+      for (final (kind, path) in [
+        ('voice', note.voicePath),
+        ('photo', note.imagePath),
+        ('photo', note.originalImagePath),
+        ('document', note.pdfPath),
+      ]) {
+        if (path == null || path.isEmpty) continue;
         final name = LocalFiles.nameOf(path);
-        if (!isSafeFileName(name) || !done.add(name)) continue;
-        final bytes = await attachments.read(path);
+        if (!done.add(name)) continue;
+        if (!isSafeFileName(name)) {
+          missing.add(MissingAttachment(note.id, kind, MissingReason.badName));
+          continue;
+        }
+        Uint8List? bytes;
+        var reason = LocalFiles.isRemote(path) ? MissingReason.download : MissingReason.notOnPhone;
+        try {
+          bytes = await attachments.read(path);
+        } on AttachmentUnavailable catch (e) {
+          reason = e.reason;
+        }
         if (bytes == null) {
-          missing++;
+          missing.add(MissingAttachment(note.id, kind, reason));
         } else {
           writer.addBytes('files/$name', bytes);
           stored++;
@@ -211,7 +282,7 @@ Future<BuiltBackup> buildBackupContainer({
       'noteCount': data.notes.where((n) => !n.isDeleted).length,
       'trashedCount': data.notes.where((n) => n.isDeleted).length,
       'attachmentCount': stored,
-      'missingAttachments': missing,
+      'missingAttachments': missing.length,
       'versionCount': data.versionCount,
       'pendingNotes': data.pendingNotes,
     });
@@ -219,7 +290,8 @@ Future<BuiltBackup> buildBackupContainer({
       noteCount: data.notes.where((n) => !n.isDeleted).length,
       trashedCount: data.notes.where((n) => n.isDeleted).length,
       attachmentCount: stored,
-      missingAttachments: missing,
+      missingAttachments: missing.length,
+      missing: missing,
       versionCount: data.versionCount,
     );
   } catch (_) {

@@ -96,6 +96,11 @@ class BackupService extends ChangeNotifier {
   bool get changedSinceBackup => _changed;
   List<BackupInfo> get history => List.unmodifiable(_history);
 
+  List<MissingAttachment> _missing = [];
+
+  /// What the last backup made on this phone had to leave out.
+  List<MissingAttachment> get missing => List.unmodifiable(_missing);
+
   /// The newest backup that finished.
   BackupInfo? get latest => _history.where((b) => b.isComplete).firstOrNull;
 
@@ -129,6 +134,14 @@ class BackupService extends ChangeNotifier {
         _history = [];
       }
     }
+    try {
+      _missing = [
+        for (final m in jsonDecode(p.getString(_k('missing')) ?? '[]') as List)
+          MissingAttachment.fromJson(Map<String, dynamic>.from(m as Map)),
+      ];
+    } catch (_) {
+      _missing = [];
+    }
     _status = _lastSuccess == null ? BackupStatus.notBackedUp : BackupStatus.idle;
     _problem = null;
     notifyListeners();
@@ -140,6 +153,7 @@ class BackupService extends ChangeNotifier {
     _debounce?.cancel();
     _uid = null;
     _history = [];
+    _missing = [];
     _lastSuccess = null;
     _status = BackupStatus.notBackedUp;
     notifyListeners();
@@ -314,7 +328,11 @@ class BackupService extends ChangeNotifier {
       final data = await sourceFor(uid).read();
       final p = await _p;
       final fingerprint = data.fingerprint;
-      if (fingerprint == p.getString(_k('last_fp')) && _lastSuccess != null) {
+      // "Back Up Now" tries again for files that might be readable this time.
+      // Also when something is missing but the reasons aren't known here.
+      final unexplained = _missing.isEmpty && (latest?.missingAttachments ?? 0) > 0;
+      final retry = manual && (unexplained || _missing.any((m) => isRetryable(m.reason)));
+      if (!retry && fingerprint == p.getString(_k('last_fp')) && _lastSuccess != null) {
         _changed = false;
         await p.setBool(_k('changed'), false);
         _setStatus(BackupStatus.completed, 1);
@@ -396,6 +414,8 @@ class BackupService extends ChangeNotifier {
       await p.setString(_k('last_fp'), fingerprint);
       await p.setBool(_k('changed'), false);
       await p.remove(_k('attempt'));
+      _missing = built.missing;
+      await p.setString(_k('missing'), jsonEncode([for (final m in _missing) m.toJson()]));
       await _saveHistory();
       _setStatus(BackupStatus.completed, 1);
       unawaited(_prune(uid));

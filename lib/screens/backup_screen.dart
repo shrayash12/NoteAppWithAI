@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../backup/backup_controller.dart';
+import '../backup/backup_data.dart';
 import '../backup/backup_keys.dart';
 import '../backup/backup_models.dart';
 import '../backup/backup_service.dart';
@@ -54,6 +55,47 @@ class _BackupScreenState extends State<BackupScreen> {
             label: 'Use mobile data', onPressed: () => service.backUp(manual: true, overrideWifiOnly: true)),
       ));
     }
+  }
+
+  /// Which notes lost an attachment in the last backup, grouped by reason.
+  void _showMissing(List<MissingAttachment> missing) {
+    final notes = context.read<NotesProvider>();
+    final titles = {
+      for (final n in [...notes.notes, ...notes.trash]) n.id: n.title,
+    };
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppTheme.getCardColor(context),
+      builder: (_) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.7,
+        maxChildSize: 0.95,
+        builder: (sheet, scroll) => ListView(
+          controller: scroll,
+          padding: const EdgeInsets.all(16),
+          children: [
+            for (final reason in MissingReason.values)
+              if (missing.any((m) => m.reason == reason)) ...[
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Text(
+                    '${missing.where((m) => m.reason == reason).length} · ${BackupStrings.missingReason(reason)}',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ),
+                for (final m in missing.where((m) => m.reason == reason))
+                  ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text((titles[m.noteId] ?? '').isEmpty ? 'Untitled note' : titles[m.noteId]!),
+                    subtitle: Text(m.kind),
+                  ),
+              ],
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _fixKey(BackupController c) async {
@@ -137,6 +179,12 @@ class _BackupScreenState extends State<BackupScreen> {
                 padding: const EdgeInsets.only(top: 4),
                 child: Text('${latest.missingAttachments} attachments could not be read and are not in this backup.',
                     style: const TextStyle(color: Colors.orange, fontSize: 12)),
+              ),
+            if (service.missing.isNotEmpty)
+              TextButton(
+                style: TextButton.styleFrom(padding: EdgeInsets.zero),
+                onPressed: () => _showMissing(service.missing),
+                child: const Text('See which notes and why'),
               ),
           ],
           const SizedBox(height: 14),

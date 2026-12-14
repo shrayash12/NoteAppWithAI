@@ -1,4 +1,5 @@
 import 'package:intl/intl.dart';
+import 'backup_data.dart';
 import 'backup_models.dart';
 
 /// Words used by the backup screens. English only for now: the rest of the app
@@ -67,6 +68,21 @@ class BackupStrings {
       case BackupProblem.other:
       case null:
         return 'Something went wrong. Nothing was lost. Please try again.';
+    }
+  }
+
+  static String missingReason(MissingReason r) {
+    switch (r) {
+      case MissingReason.notOnPhone:
+        return 'The file is not on this phone and was never uploaded from the phone that made it.';
+      case MissingReason.gone:
+        return 'The file no longer exists in the cloud.';
+      case MissingReason.blocked:
+        return 'The cloud refused access to the file (Storage rules).';
+      case MissingReason.download:
+        return 'The download failed. Back Up Now tries again.';
+      case MissingReason.badName:
+        return 'The file has a name that can\'t be backed up.';
     }
   }
 
